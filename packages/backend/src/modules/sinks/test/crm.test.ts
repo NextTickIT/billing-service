@@ -4,7 +4,7 @@ import {
   EVENT_NAMES,
   type StoredEvent,
 } from '@billing-service/shared';
-import { Duration, Effect, Fiber, TestClock } from 'effect';
+import { Duration, Effect, Either, Fiber, TestClock } from 'effect';
 
 import type { RateLimiter } from '@/infra/rate-limiter.js';
 import {
@@ -15,6 +15,11 @@ import {
 } from '@/modules/sinks/crm.js';
 import type { FetchLike } from '@/modules/sinks/sendpulse.js';
 import { snakeCaseKeys, toSnakeCase } from '@/modules/sinks/snake-case.js';
+import {
+  CRM_STANDARD_CATALOG,
+  type CrmStandardCatalogName,
+  decodeStandard,
+} from '@/modules/sinks/test/crm-catalog.js';
 
 const event = (over: Partial<StoredEvent> = {}): StoredEvent => ({
   id: 'evt_k1:succeeded',
@@ -27,8 +32,15 @@ const event = (over: Partial<StoredEvent> = {}): StoredEvent => ({
   payload: {
     amount: 30000,
     currency: 0,
+    method: 0,
+    period: 'P1M',
+    source: 'wayforpay_charge',
+    chargeKind: 'scheduled',
     nextPaymentDate: '2026-04-01T00:00:00.000Z',
+    nextAmount: 30000,
     periodStart: '2026-03-01T00:00:00.000Z',
+    periodEnd: '2026-04-01T00:00:00.000Z',
+    recurring: true,
     metadata: null,
   },
   ...over,
@@ -90,12 +102,22 @@ describe('snakeCaseKeys', () => {
 
 const SUBSCRIPTION = 'pay_1';
 const CORRELATION = 'wp:order-1|Approved';
+const TRANSACTION = 'evt_k1:succeeded';
 
-/** One row per event kind billing emits: the stored payload, and the wire payload the CRM
- * must receive — the two subject fields first, then the payload's own keys, snake_cased. */
+/** The subject fields every wire payload ends with. */
+const SUBJECT = { aggregate_id: SUBSCRIPTION, correlation_id: CORRELATION };
+
+/**
+ * One row per event kind billing emits: the stored name and payload, then the name and
+ * wire payload the CRM must receive. A kind with a CRM standard name (guildmaster
+ * `STANDARD_EVENT_CATALOG`, v3) is posted under that name with the catalog's fields; any
+ * other kind keeps its own name and its payload, snake_cased. Every wire payload ends with
+ * the two subject fields.
+ */
 const KINDS: readonly (readonly [
   StoredEvent['name'],
   Record<string, unknown>,
+  string,
   Record<string, unknown>,
 ])[] = [
   [
@@ -113,22 +135,28 @@ const KINDS: readonly (readonly [
       periodEnd: '2026-04-01T00:00:00.000Z',
       recurring: true,
       metadata: null,
+      checkoutSessionId: 'chk_paid',
+      creditsPeriod: true,
     },
+    'payment_succeeded',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 150000,
+      transaction_id: TRANSACTION,
+      payment_kind: 'initial',
+      subscription_id: SUBSCRIPTION,
+      checkout_session_id: 'chk_paid',
+      charge_origin: 'checkout',
+      amount_minor: 150000,
       currency: 0,
-      method: 0,
+      credits_period: true,
       period: 'P1M',
-      source: 'wayforpay_callback',
-      charge_kind: 'checkout',
-      next_payment_date: '2026-04-01T00:00:00.000Z',
-      next_amount: 120000,
       period_start: '2026-03-01T00:00:00.000Z',
       period_end: '2026-04-01T00:00:00.000Z',
+      next_payment_date: '2026-04-01T00:00:00.000Z',
+      method: 0,
       recurring: true,
+      next_amount_minor: 120000,
       metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -145,23 +173,27 @@ const KINDS: readonly (readonly [
       periodStart: '2026-04-01T00:00:00.000Z',
       periodEnd: '2026-05-01T00:00:00.000Z',
       recurring: true,
-      metadata: null,
+      metadata: { planCode: 'half_year' },
+      cardCheckFirstCharge: true,
     },
+    'payment_succeeded',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 150000,
+      transaction_id: TRANSACTION,
+      payment_kind: 'recurring',
+      subscription_id: SUBSCRIPTION,
+      charge_origin: 'scheduled',
+      amount_minor: 150000,
       currency: 0,
-      method: 0,
       period: 'P1M',
-      source: 'wayforpay_charge',
-      charge_kind: 'scheduled',
-      next_payment_date: '2026-05-01T00:00:00.000Z',
-      next_amount: 150000,
       period_start: '2026-04-01T00:00:00.000Z',
       period_end: '2026-05-01T00:00:00.000Z',
+      next_payment_date: '2026-05-01T00:00:00.000Z',
+      method: 0,
       recurring: true,
-      metadata: null,
+      next_amount_minor: 150000,
+      card_check_first_charge: true,
+      metadata: { planCode: 'half_year' },
+      ...SUBJECT,
     },
   ],
   [
@@ -180,9 +212,8 @@ const KINDS: readonly (readonly [
       recurring: true,
       metadata: null,
     },
+    'subscription_migrated',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
       amount: 150000,
       currency: 0,
       method: 0,
@@ -195,6 +226,7 @@ const KINDS: readonly (readonly [
       period_end: '2026-05-01T00:00:00.000Z',
       recurring: true,
       metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -213,21 +245,22 @@ const KINDS: readonly (readonly [
       recurring: false,
       metadata: null,
     },
+    'payment_succeeded',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 90000,
+      transaction_id: TRANSACTION,
+      payment_kind: 'one_time',
+      subscription_id: SUBSCRIPTION,
+      charge_origin: 'checkout',
+      amount_minor: 90000,
       currency: 0,
-      method: 0,
       period: 'P3M',
-      source: 'wayforpay_callback',
-      charge_kind: 'checkout',
-      next_payment_date: null,
-      next_amount: null,
       period_start: '2026-03-01T00:00:00.000Z',
       period_end: '2026-06-01T00:00:00.000Z',
+      method: 0,
       recurring: false,
+      next_amount_minor: null,
       metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -240,18 +273,21 @@ const KINDS: readonly (readonly [
       reason: 'Declined',
       source: 'wayforpay_callback',
     },
+    'payment_failed',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 150000,
+      transaction_id: TRANSACTION,
+      subscription_id: SUBSCRIPTION,
+      reason: 'Declined',
+      amount_minor: 150000,
       currency: 0,
       method: 0,
-      period: 'P1M',
-      reason: 'Declined',
-      source: 'wayforpay_callback',
+      failure_stage: 'initial',
+      ...SUBJECT,
     },
   ],
   [
+    // A declined prolongation leaves the subscription as it was: no stage, because the
+    // catalog's `renewal` says the subscription ends.
     'recurring_payment_failed',
     {
       amount: 150000,
@@ -261,15 +297,15 @@ const KINDS: readonly (readonly [
       reason: 'Declined',
       source: 'wayforpay_callback',
     },
+    'payment_failed',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 150000,
+      transaction_id: TRANSACTION,
+      subscription_id: SUBSCRIPTION,
+      reason: 'Declined',
+      amount_minor: 150000,
       currency: 0,
       method: 0,
-      period: 'P1M',
-      reason: 'Declined',
-      source: 'wayforpay_callback',
+      ...SUBJECT,
     },
   ],
   [
@@ -282,15 +318,15 @@ const KINDS: readonly (readonly [
       renewal: { amount: 5000, period: 'P4W' },
       metadata: null,
     },
+    'payment_created',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
       amount: 150000,
       currency: 0,
       method: 0,
       period: 'P1M',
       renewal: { amount: 5000, period: 'P4W' },
       metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -303,24 +339,30 @@ const KINDS: readonly (readonly [
       currency: 0,
       method: 0,
     },
+    'payment_failed',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      attempt: 2,
-      next_retry_date: '2026-03-04T00:00:00.000Z',
+      transaction_id: TRANSACTION,
+      subscription_id: SUBSCRIPTION,
       reason: 'Insufficient funds',
-      amount: 150000,
+      amount_minor: 150000,
       currency: 0,
       method: 0,
+      attempt: 2,
+      next_retry_date: '2026-03-04T00:00:00.000Z',
+      failure_stage: 'retry',
+      ...SUBJECT,
     },
   ],
   [
     'renewal_failed',
     { reason: 'retries_exhausted' },
+    'payment_failed',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
+      transaction_id: TRANSACTION,
+      subscription_id: SUBSCRIPTION,
       reason: 'retries_exhausted',
+      failure_stage: 'renewal',
+      ...SUBJECT,
     },
   ],
   [
@@ -335,19 +377,19 @@ const KINDS: readonly (readonly [
       windowExpiresAt: '2026-03-04T00:00:00.000Z',
       attempt: 1,
       nextRetryDate: '2026-03-02T00:00:00.000Z',
+      cycleOptions: [1],
     },
+    'payment_action_required',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 4900,
+      subscription_id: SUBSCRIPTION,
+      payment_id: 'pay_1',
+      amount_minor: 4900,
       currency: 1,
       method: 1,
-      payment_id: 'pay_1',
       checkout_url: 'https://pay.example.test/c/chk_1',
       due_date: '2026-03-01T00:00:00.000Z',
       window_expires_at: '2026-03-04T00:00:00.000Z',
-      attempt: 1,
-      next_retry_date: '2026-03-02T00:00:00.000Z',
+      ...SUBJECT,
     },
   ],
   [
@@ -363,9 +405,8 @@ const KINDS: readonly (readonly [
       checkoutUrl: 'https://pay.example.test/c/chk_7',
       cycleOptions: [1, 3, 6],
     },
+    'upcoming_charge',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
       payment_id: 'pay_1',
       amount: 150000,
       currency: 0,
@@ -375,6 +416,7 @@ const KINDS: readonly (readonly [
       notice_days: 7,
       checkout_url: 'https://pay.example.test/c/chk_7',
       cycle_options: [1, 3, 6],
+      ...SUBJECT,
     },
   ],
   [
@@ -388,9 +430,8 @@ const KINDS: readonly (readonly [
       sessionId: 'chk_9',
       claimedAt: '2026-03-09T08:30:00.000Z',
     },
+    'charge_deferred',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
       payment_id: 'pay_1',
       method: 0,
       due_date: '2026-03-09T09:00:00.000Z',
@@ -398,64 +439,74 @@ const KINDS: readonly (readonly [
       grace_seconds: 3600,
       session_id: 'chk_9',
       claimed_at: '2026-03-09T08:30:00.000Z',
+      ...SUBJECT,
     },
   ],
   [
     'payment_cancelled',
     { reason: 'operator' },
-    {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      reason: 'operator',
-    },
+    'renewal_cancelled',
+    { subscription_id: SUBSCRIPTION, reason: 'operator', ...SUBJECT },
   ],
   [
     'payment_reactivated',
     {},
-    { aggregate_id: SUBSCRIPTION, correlation_id: CORRELATION },
+    'subscription_reactivated',
+    { subscription_id: SUBSCRIPTION, ...SUBJECT },
   ],
   [
     'payment_deferred',
-    { newPeriodEnd: '2026-04-08T00:00:00.000Z', days: 7 },
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
+      newPeriodEnd: '2026-04-08T00:00:00.000Z',
+      days: 7,
+      reason: 'campaign',
+      revision: 3,
+    },
+    'subscription_deferred',
+    {
+      subscription_id: SUBSCRIPTION,
       new_period_end: '2026-04-08T00:00:00.000Z',
       days: 7,
+      reason: 'campaign',
+      revision: 3,
+      ...SUBJECT,
     },
   ],
   [
     'method_changed',
     { method: 1 },
-    { aggregate_id: SUBSCRIPTION, correlation_id: CORRELATION, method: 1 },
+    'method_changed',
+    { method: 1, ...SUBJECT },
   ],
   [
     'external_user_id_changed',
     { from: 'sp:41', to: 'sp:42', movedPayments: 3, movedSessions: 1 },
+    'external_user_id_changed',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
       from: 'sp:41',
       to: 'sp:42',
       moved_payments: 3,
       moved_sessions: 1,
+      ...SUBJECT,
     },
   ],
   [
     'card_change_succeeded',
     { method: 0 },
-    { aggregate_id: SUBSCRIPTION, correlation_id: CORRELATION, method: 0 },
+    'card_change_succeeded',
+    { method: 0, ...SUBJECT },
   ],
   [
     'card_change_failed',
     { reason: 'Declined' },
-    {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      reason: 'Declined',
-    },
+    'card_change_failed',
+    { reason: 'Declined', ...SUBJECT },
   ],
   [
+    // The registry's refund keys (`amount`, `source`, `order_reference`,
+    // `original_event_id`) ride along: the CRM judges `payment_refunded` by its registry
+    // until it checks the name against the catalog, and refuses a refund the registry
+    // rejects.
     'payment_refunded',
     {
       amount: 223750,
@@ -465,15 +516,18 @@ const KINDS: readonly (readonly [
       originalEventId: 'evt_w4pcb:chk_1|Approved:succeeded',
       reason: 'Refunded by merchant',
     },
+    'payment_refunded',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 223750,
+      transaction_id: TRANSACTION,
+      original_transaction_id: 'evt_w4pcb:chk_1|Approved:succeeded',
+      amount_minor: 223750,
       currency: 0,
+      reason: 'Refunded by merchant',
       source: 'wayforpay_callback',
+      amount: 223750,
       order_reference: 'chk_1',
       original_event_id: 'evt_w4pcb:chk_1|Approved:succeeded',
-      reason: 'Refunded by merchant',
+      ...SUBJECT,
     },
   ],
   [
@@ -494,23 +548,16 @@ const KINDS: readonly (readonly [
       checkoutSessionId: 'chk_cc',
       cardCheckMethod: 'charge_refund',
     },
+    'card_checked',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      amount: 0,
-      currency: 1,
-      method: 0,
-      period: 'P4W',
-      source: 'wayforpay_callback',
-      charge_kind: 'checkout',
-      next_payment_date: '2026-04-01T00:00:00.000Z',
-      next_amount: 5000,
-      period_start: null,
-      period_end: null,
-      recurring: true,
-      metadata: null,
+      subscription_id: SUBSCRIPTION,
       checkout_session_id: 'chk_cc',
-      card_check_method: 'charge_refund',
+      currency: 1,
+      next_amount_minor: 5000,
+      next_payment_date: '2026-04-01T00:00:00.000Z',
+      period: 'P4W',
+      metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -521,13 +568,13 @@ const KINDS: readonly (readonly [
       metadata: null,
       cardCheckMethod: 'lookup',
     },
+    'card_check_declined',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
-      reason: 'late',
+      subscription_id: SUBSCRIPTION,
       checkout_session_id: 'chk_cc',
+      reason: 'late',
       metadata: null,
-      card_check_method: 'lookup',
+      ...SUBJECT,
     },
   ],
   [
@@ -541,16 +588,17 @@ const KINDS: readonly (readonly [
       checkoutSessionId: 'chk_cc',
       metadata: null,
     },
+    'card_check_unrefunded',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
+      subscription_id: SUBSCRIPTION,
+      checkout_session_id: 'chk_cc',
       order_reference: 'chk_cc',
-      amount: 100,
+      amount_minor: 100,
       currency: 1,
       reason_code: '1109',
       outcome_uncertain: false,
-      checkout_session_id: 'chk_cc',
       metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -562,14 +610,15 @@ const KINDS: readonly (readonly [
       checkoutSessionId: 'chk_cc',
       metadata: null,
     },
+    'card_check_unclear',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
+      subscription_id: SUBSCRIPTION,
+      checkout_session_id: 'chk_cc',
       status: 'Approved',
       reason_code: '1100',
       token_present: true,
-      checkout_session_id: 'chk_cc',
       metadata: null,
+      ...SUBJECT,
     },
   ],
   [
@@ -582,27 +631,42 @@ const KINDS: readonly (readonly [
       amount: 4900,
       currency: 1,
     },
+    'unknown_payment_quarantined',
     {
-      aggregate_id: SUBSCRIPTION,
-      correlation_id: CORRELATION,
       quarantine_id: 'q_1',
       incoming_event_id: 'in_1',
       source: 'whitepay_callback',
       external_ref: 'order-2',
       amount: 4900,
       currency: 1,
+      ...SUBJECT,
     },
   ],
 ];
+
+/** A stored event of `name` whose payload fits its domain variant (the row above). */
+const eventOf = (
+  name: StoredEvent['name'],
+  over: Partial<StoredEvent> = {},
+): StoredEvent =>
+  event({
+    name,
+    payload: KINDS.find(([stored]) => stored === name)?.[1] ?? {},
+    ...over,
+  });
+
+/** What billing POSTs, as the CRM parses it: absent keys are gone, dates are strings. */
+const wire = (e: StoredEvent): unknown =>
+  JSON.parse(JSON.stringify(Either.getOrThrow(crmBody(e))));
 
 describe('crmBody', () => {
   // The CRM keeps `id, name, occurred_at, external_user_id, payload` and dedupes on `id`;
   // its registry requires `aggregate_id` and `correlation_id` inside every billing
   // payload. The top-level copies and `idempotency_key` ride along for other readers.
   it.each(KINDS)(
-    'posts %s with the subject fields inside the payload and the envelope on top',
-    (name, payload, expectedPayload) => {
-      const body = crmBody(
+    'posts %s under its CRM name, the subject fields inside the payload and the envelope on top',
+    (name, payload, wireName, expectedPayload) => {
+      const body = wire(
         event({
           name,
           correlationId: CORRELATION,
@@ -612,9 +676,9 @@ describe('crmBody', () => {
       );
 
       expect(body).toEqual({
-        id: 'evt_k1:succeeded',
-        idempotency_key: 'evt_k1:succeeded',
-        name,
+        id: TRANSACTION,
+        idempotency_key: TRANSACTION,
+        name: wireName,
         occurred_at: '2026-03-01T10:30:00.000Z',
         external_user_id: 'sp:42',
         correlation_id: CORRELATION,
@@ -627,22 +691,32 @@ describe('crmBody', () => {
   it('covers every event kind billing emits', () => {
     expect(KINDS.map(([name]) => name).sort()).toEqual([...EVENT_NAMES].sort());
   });
+});
 
-  it('carries the settling checkout session as checkout_session_id', () => {
-    const body = crmBody(
-      event({
-        payload: { chargeKind: 'checkout', checkoutSessionId: 'chk_paid' },
-      }),
-    ) as { payload: Record<string, unknown> };
+describe('crmBody — the CRM catalog', () => {
+  it.each(
+    KINDS.filter(([, , wireName]) =>
+      Object.hasOwn(CRM_STANDARD_CATALOG, wireName),
+    ),
+  )(
+    '%s fits the CRM catalog under its standard name',
+    (name, payload, wireName) => {
+      const body = wire(
+        event({ name, aggregateId: SUBSCRIPTION, payload }),
+      ) as { payload: unknown };
 
-    expect(body.payload).toMatchObject({
-      charge_kind: 'checkout',
-      checkout_session_id: 'chk_paid',
-    });
-  });
+      expect(() =>
+        decodeStandard(wireName as CrmStandardCatalogName, body.payload),
+      ).not.toThrow();
+    },
+  );
+});
 
+describe('crmBody — what the payload carries', () => {
   it('never adds the SendPulse *_formatted twins', () => {
-    const body = crmBody(event()) as { payload: Record<string, unknown> };
+    const body = wire(eventOf('upcoming_charge')) as {
+      payload: Record<string, unknown>;
+    };
     // Those exist so a flow can drop a value into a Russian sentence. The CRM renders its
     // own UI from the canonical instant, and a pre-rendered date would be wrong for it.
     expect(
@@ -650,72 +724,57 @@ describe('crmBody', () => {
     ).toBe(false);
   });
 
-  it('passes a caller metadata object through verbatim', () => {
-    const body = crmBody(
-      event({
-        payload: { amount: 1, metadata: { planCode: 'half_year', tier: 2 } },
-      }),
-    ) as { payload: { metadata: unknown } };
-    expect(body.payload.metadata).toEqual({ planCode: 'half_year', tier: 2 });
-  });
+  it.each(['payment_created', 'recurring_payment_succeeded'] as const)(
+    '%s passes a caller metadata object through verbatim',
+    (name) => {
+      const body = wire(
+        eventOf(name, {
+          payload: {
+            ...KINDS.find(([stored]) => stored === name)?.[1],
+            metadata: { planCode: 'half_year', utmSource: 'tg' },
+          },
+        }),
+      ) as { payload: { metadata: unknown } };
+
+      expect(body.payload.metadata).toEqual({
+        planCode: 'half_year',
+        utmSource: 'tg',
+      });
+    },
+  );
 
   it('carries a null externalUserId (a quarantine event has no contact)', () => {
-    const body = crmBody(event({ externalUserId: null })) as {
-      external_user_id: unknown;
-    };
+    const body = wire(
+      eventOf('unknown_payment_quarantined', { externalUserId: null }),
+    ) as { external_user_id: unknown };
+
     expect(body.external_user_id).toBe(null);
   });
-});
 
-describe('crmBody — payment_refunded', () => {
-  // The CRM registry (guildmaster `crmEvents.ts`) files a refund under its subscription and
-  // finds the reversed purchase by `original_event_id`; this is the whole body it receives.
-  it('posts the refund with the reversed order and success event in the payload', () => {
-    const body = crmBody({
-      id: 'evt_refund:chk_1',
-      idempotencyKey: 'evt_refund:chk_1',
-      name: 'payment_refunded',
-      occurredAt: new Date('2026-09-06T12:00:00Z'),
-      correlationId: 'w4pcb:chk_1|Refunded',
-      externalUserId: '64b7f0c2a1d3e4f5a6b7c8d9',
-      aggregateId: 'pay_1',
-      payload: {
-        amount: 223750,
-        currency: 0,
-        source: 'wayforpay_callback',
-        orderReference: 'chk_1',
-        originalEventId: 'evt_w4pcb:chk_1|Approved:succeeded',
-      },
-    });
+  it('refuses a standard-named event whose stored payload does not fit its variant', () => {
+    const body = crmBody(
+      event({ name: 'payment_refunded', payload: { amount: 1 } }),
+    );
 
-    expect(body).toEqual({
-      id: 'evt_refund:chk_1',
-      idempotency_key: 'evt_refund:chk_1',
-      name: 'payment_refunded',
-      occurred_at: '2026-09-06T12:00:00.000Z',
-      correlation_id: 'w4pcb:chk_1|Refunded',
-      external_user_id: '64b7f0c2a1d3e4f5a6b7c8d9',
-      aggregate_id: 'pay_1',
-      payload: {
-        amount: 223750,
-        currency: 0,
-        source: 'wayforpay_callback',
-        order_reference: 'chk_1',
-        original_event_id: 'evt_w4pcb:chk_1|Approved:succeeded',
-        aggregate_id: 'pay_1',
-        correlation_id: 'w4pcb:chk_1|Refunded',
-      },
-    });
+    expect(Either.isLeft(body)).toBe(true);
+    expect(JSON.stringify(body)).toContain(
+      'stored payment_refunded evt_k1:succeeded does not fit its domain schema',
+    );
   });
 });
 
 describe('crmBody — the subject', () => {
   it('keeps the envelope subject when the payload carries keys of the same name', () => {
-    const body = crmBody(
+    const body = wire(
       event({
+        name: 'method_changed',
         aggregateId: 'pay_real',
         correlationId: 'corr_real',
-        payload: { aggregateId: 'pay_spoofed', correlationId: 'corr_spoofed' },
+        payload: {
+          method: 1,
+          aggregateId: 'pay_spoofed',
+          correlationId: 'corr_spoofed',
+        },
       }),
     ) as { payload: Record<string, unknown> };
 
@@ -802,9 +861,9 @@ const PERMANENT = { _tag: 'Left', left: { sink: 'crm', permanent: true } };
 const RETRYABLE = { _tag: 'Left', left: { sink: 'crm', permanent: false } };
 
 describe('makeCrmConnector — what the CRM stored', () => {
-  // The success kinds move money; the CRM acts on them only once they are `validated`, so
-  // anything else would be acknowledged and never paid. Every other kind is delivered
-  // unless the CRM rejected it.
+  // The successes and the refund (`payment_succeeded`, `payment_refunded`) move money; the
+  // CRM acts on them only once they are `validated`, so anything else would be
+  // acknowledged and never paid. Every other name is delivered unless the CRM rejected it.
   it.effect.each([
     ['initial_payment_succeeded', 'validated', DELIVERED],
     ['initial_payment_succeeded', 'unregistered', PERMANENT],
@@ -833,7 +892,7 @@ describe('makeCrmConnector — what the CRM stored', () => {
     Effect.gen(function* () {
       const crm = crmAnswering(ack(schemaStatus));
 
-      const result = yield* deliver(client(crm.fetch), event({ name }));
+      const result = yield* deliver(client(crm.fetch), eventOf(name));
 
       expect(result).toMatchObject(expected);
       expect(crm.posts).toHaveLength(1);
@@ -849,11 +908,26 @@ describe('makeCrmConnector — what the CRM stored', () => {
       expect(result).toMatchObject({
         _tag: 'Left',
         left: {
-          reason:
-            'crm stored recurring_payment_succeeded as rejected (event crm_evt_1)',
+          reason: 'crm stored payment_succeeded as rejected (event crm_evt_1)',
         },
       });
     }),
+  );
+
+  it.effect(
+    'a stored event that does not fit its own variant fails for good, unsent',
+    () =>
+      Effect.gen(function* () {
+        const crm = crmAnswering(ack('validated'));
+
+        const result = yield* deliver(
+          client(crm.fetch),
+          event({ name: 'payment_refunded', payload: { amount: 1 } }),
+        );
+
+        expect(result).toMatchObject(PERMANENT);
+        expect(crm.posts).toHaveLength(0);
+      }),
   );
 });
 
@@ -878,7 +952,7 @@ describe('makeCrmConnector — the card-check kinds and the handover defer', () 
     Effect.gen(function* () {
       const crm = crmAnswering(ack(schemaStatus));
 
-      const result = yield* deliver(client(crm.fetch), event({ name }));
+      const result = yield* deliver(client(crm.fetch), eventOf(name));
 
       expect(result).toMatchObject(expected);
       expect(crm.posts).toHaveLength(1);
@@ -1086,7 +1160,7 @@ describe('makeCrmConnector — the request', () => {
         expect(crm.posts[0]).toMatchObject({
           url: 'https://crm.example/api/public/v1/events',
           method: 'POST',
-          body: { id: 'evt_k1:succeeded', name: 'recurring_payment_succeeded' },
+          body: { id: 'evt_k1:succeeded', name: 'payment_succeeded' },
         });
         expect(crm.posts[0]?.headers).toEqual({
           'Content-Type': 'application/json',
@@ -1220,7 +1294,7 @@ describe('makeCrmConnector — kinds the CRM never receives', () => {
 
       const result = yield* deliver(
         client(crm.fetch),
-        event({ name: 'unknown_payment_quarantined', externalUserId: null }),
+        eventOf('unknown_payment_quarantined', { externalUserId: null }),
       );
 
       expect(result).toMatchObject(DELIVERED);

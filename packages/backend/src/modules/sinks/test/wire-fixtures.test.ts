@@ -10,6 +10,8 @@ import {
   type StoredEvent,
 } from '@billing-service/shared';
 
+import { Either } from 'effect';
+
 import type { Charge } from '@/modules/charge/contracts.js';
 import { recurringPaymentSucceeded } from '@/modules/charge/domain.js';
 import {
@@ -22,13 +24,18 @@ import {
 import { cardCheckRefundFailed } from '@/modules/checkout/card-check-refund.js';
 import { paymentDeferred } from '@/modules/payment/cancel.js';
 import { crmBody } from '@/modules/sinks/crm.js';
+import {
+  type CrmStandardCatalogName,
+  decodeStandard,
+} from '@/modules/sinks/test/crm-catalog.js';
 
 /**
- * The shared wire fixtures (plan §6): the CRM body of each new card-check event, of a
- * handover `payment_deferred` and of a first-charge success, built here by the production
- * builders and `crmBody`. The guildmaster contract tests and the analytics decoder tests
- * carry byte-identical copies of these files, so a change that moves the wire breaks here
- * first.
+ * The shared wire fixtures (plan §6): the CRM body of each card-check event, of a handover
+ * defer and of a first-charge success, built here by the production builders and
+ * `crmBody`. A file is named after billing's stored kind; its body carries the CRM's
+ * standard name where the catalog has one. The guildmaster contract tests and the
+ * analytics decoder tests carry copies of these files, so a change that moves the wire
+ * breaks here first.
  */
 const fixture = (name: string): unknown =>
   JSON.parse(
@@ -204,22 +211,36 @@ const FIXTURES: readonly (readonly [string, DomainEvent])[] = [
   ],
 ];
 
+/** The POSTed body as the CRM parses it. */
+const wire = (event: DomainEvent): unknown =>
+  JSON.parse(JSON.stringify(Either.getOrThrow(crmBody(stored(event)))));
+
 describe('the shared wire fixtures are what billing posts to the CRM', () => {
   it.each(FIXTURES)('%s', (name, event) => {
-    const body = crmBody(stored(event));
+    const body = wire(event);
 
     expect(body).toEqual(fixture(name));
   });
 
+  it.each(FIXTURES.filter(([name]) => name !== 'payment_created_card_check'))(
+    '%s fits the CRM catalog under the name it is posted as',
+    (name) => {
+      const body = fixture(name) as {
+        name: CrmStandardCatalogName;
+        payload: unknown;
+      };
+
+      expect(() => decodeStandard(body.name, body.payload)).not.toThrow();
+    },
+  );
+
   it('the anomaly reports that a token came, never the token itself', () => {
     const body = JSON.stringify(
-      crmBody(
-        stored(
-          cardCheckAnomaly(
-            callback('Approved'),
-            session,
-            cardCheckEvidence(callback('Approved')),
-          ),
+      wire(
+        cardCheckAnomaly(
+          callback('Approved'),
+          session,
+          cardCheckEvidence(callback('Approved')),
         ),
       ),
     );
