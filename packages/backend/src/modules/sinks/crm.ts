@@ -5,10 +5,10 @@ import { isTransientStatus } from '@/infra/http/retry.js';
 import type { RateLimiter } from '@/infra/rate-limiter.js';
 import { SinkError, type SinkConnector } from '@/infra/sinks.js';
 import {
+  type CrmStandardName,
   crmStandardEvent,
   isStandardSource,
   type StandardSourceName,
-  StandardSourceEvent,
 } from '@/modules/sinks/crm-standard.js';
 import type { FetchLike } from '@/modules/sinks/sendpulse.js';
 import { snakeCaseKeys } from '@/modules/sinks/snake-case.js';
@@ -107,22 +107,20 @@ const envelopeOf = (
 });
 
 /**
- * An event with a standard name is read as its typed domain variant, so its standard
- * payload is built from known fields. A stored row that does not fit its own variant is a
- * billing defect the operator must see: re-sending it cannot fix it.
+ * An event with a standard name is read for what that name requires. A stored row that
+ * lacks it is a billing defect the operator must see: re-sending it cannot fix it. The
+ * message names the failing paths, never the values.
  */
 const standardBody = (
   event: StoredEvent & { readonly name: StandardSourceName },
 ): Either.Either<CrmBody, string> =>
-  Either.match(Schema.validateEither(StandardSourceEvent)(event), {
-    onLeft: (error) =>
+  Either.match(crmStandardEvent(event), {
+    onLeft: (paths) =>
       Either.left(
-        `stored ${event.name} ${event.id} does not fit its domain schema: ${error.message}`,
+        `stored ${event.name} ${event.id} lacks what its standard name requires: ${paths}`,
       ),
-    onRight: (typed) => {
-      const standard = crmStandardEvent(typed);
-      return Either.right(envelopeOf(event, standard.name, standard.payload));
-    },
+    onRight: (standard) =>
+      Either.right(envelopeOf(event, standard.name, standard.payload)),
   });
 
 /** The wire body. Exported so a test asserts the contract. */
@@ -154,24 +152,31 @@ type SchemaStatus = Schema.Schema.Type<typeof CrmAccepted>['schema_status'];
  * nothing but `validated` counts as delivered. A refund moves money back, and the reports
  * exclude a purchase only on a `validated` refund (docs/34).
  */
-const MONEY_NAMES: ReadonlySet<string> = new Set([
+const MONEY_NAMES: ReadonlySet<CrmStandardName> = new Set<CrmStandardName>([
   'payment_succeeded',
   'payment_refunded',
 ]);
 
 /**
- * The card-check facts the CRM acts on (activate a migration, close an attempt, open a
- * case, show support a verify charge to refund by hand), and the handover defer it keys
- * its handover date on. Like the money names, only `validated` counts. Unlike them,
- * `unregistered` is retried: it means the CRM image predates these names, and the fact must
- * reach it once it is upgraded.
+ * The facts the CRM acts on only once its catalog checks them: the card-check outcomes
+ * (activate a migration, close an attempt, open a case, show support a verify charge to
+ * refund by hand), and `payment_failed` (a renewal's lapse retires a handover; the profile
+ * reads renewal and retry failures), plus the handover defer it keys its handover date on.
+ * Like the money names, only `validated` counts. Unlike them, `unregistered` is retried: it
+ * means the CRM has not switched the name to its catalog yet, and the fact must reach it
+ * once it does.
  */
-const CARD_CHECK_NAMES: ReadonlySet<string> = new Set([
+const AWAITING_NAMES: ReadonlySet<CrmStandardName> = new Set<CrmStandardName>([
+  'payment_failed',
   'card_checked',
   'card_check_declined',
   'card_check_unclear',
   'card_check_unrefunded',
 ]);
+
+/** Whether `name`, any posted name, is one of `names`. */
+const isOneOf = (names: ReadonlySet<CrmStandardName>, name: string): boolean =>
+  (names as ReadonlySet<string>).has(name);
 
 const isHandoverDefer = (body: CrmBody): boolean =>
   body.name === 'subscription_deferred' &&
@@ -179,11 +184,11 @@ const isHandoverDefer = (body: CrmBody): boolean =>
 
 /** A name that waits for an upgraded CRM rather than dead-lettering as `unregistered`. */
 const awaitsRegistration = (body: CrmBody): boolean =>
-  CARD_CHECK_NAMES.has(body.name) || isHandoverDefer(body);
+  isOneOf(AWAITING_NAMES, body.name) || isHandoverDefer(body);
 
 /** Is a stored `schema_status` a delivery, for this body? */
 const accepts = (body: CrmBody, status: SchemaStatus): boolean =>
-  MONEY_NAMES.has(body.name) || awaitsRegistration(body)
+  isOneOf(MONEY_NAMES, body.name) || awaitsRegistration(body)
     ? status === 'validated'
     : status !== 'rejected';
 

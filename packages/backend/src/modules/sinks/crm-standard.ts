@@ -1,24 +1,10 @@
 import {
-  CardCheckAnomalyEvent,
-  CardCheckFailedEvent,
-  CardCheckRefundFailedEvent,
-  ChargeRetryFailedEvent,
-  type DomainEvent,
+  CurrencySchema,
   type EventName,
-  InitialPaymentFailedEvent,
-  InitialPaymentSucceededEvent,
-  OneTimePurchaseSucceededEvent,
-  PaymentCancelledEvent,
-  PaymentDeferredEvent,
-  PaymentManualRequiredEvent,
-  PaymentReactivatedEvent,
-  PaymentRefundedEvent,
-  RecurringPaymentFailedEvent,
-  RecurringPaymentSucceededEvent,
-  RenewalFailedEvent,
-  SubscriptionCardCheckedEvent,
+  Metadata,
+  type StoredEvent,
 } from '@billing-service/shared';
-import { Schema } from 'effect';
+import { Either, ParseResult, Schema } from 'effect';
 
 /**
  * The CRM's standard event names (guildmaster `packages/contract/src/crmEvents.ts`,
@@ -46,17 +32,46 @@ export type CrmStandardName =
 
 export interface CrmStandardEvent {
   readonly name: CrmStandardName;
-  /** snake_case already; a key whose value is `undefined` is absent on the wire. */
+  /** snake_case already; a key whose value is `undefined` is absent on the wire. Keys the
+   * catalog does not name (`source`, `cycles`, …) ride along: the CRM keeps the payload
+   * whole, and its catalog lets extra keys pass. */
   readonly payload: Readonly<Record<string, unknown>>;
 }
 
-type Of<N extends EventName> = Extract<DomainEvent, { readonly name: N }>;
+/*
+ * What each builder reads from a STORED payload. A field the catalog requires is required
+ * here; every other field is optional. An event stored before billing added a field (e.g.
+ * `nextAmount`, `revision`, the retry's money) must still go out: the outbox redelivers old
+ * rows, and the current domain variant would refuse them.
+ */
+const Text = Schema.String;
+const opt = <S extends Schema.Schema.Any>(schema: S) => Schema.optional(schema);
+const optNullText = opt(Schema.NullOr(Text));
 
-type Succeeded = Of<
-  | 'initial_payment_succeeded'
-  | 'recurring_payment_succeeded'
-  | 'one_time_purchase_succeeded'
->;
+const succeededFields = {
+  amount: Schema.Int,
+  currency: CurrencySchema,
+  method: opt(Schema.Int),
+  source: opt(Text),
+  chargeKind: opt(Text),
+  nextPaymentDate: optNullText,
+  nextAmount: opt(Schema.NullOr(Schema.Int)),
+  cycles: opt(Schema.Int),
+  periodStart: optNullText,
+  periodEnd: optNullText,
+  recurring: opt(Schema.Boolean),
+  metadata: opt(Schema.NullOr(Metadata)),
+  checkoutSessionId: opt(Text),
+  cardCheckFirstCharge: opt(Schema.Boolean),
+  creditsPeriod: opt(Schema.Boolean),
+};
+
+/** A subscription's payment names its period; a single purchase need not. */
+const SubscriptionPayment = Schema.Struct({
+  ...succeededFields,
+  period: Text,
+});
+const SinglePurchase = Schema.Struct({ ...succeededFields, period: opt(Text) });
 
 const PAYMENT_KIND = {
   initial_payment_succeeded: 'initial',
@@ -67,33 +82,44 @@ const PAYMENT_KIND = {
 /** `transaction_id` is the success event's own id: the id a refund names as its
  * `originalEventId`, and the one the CRM's backfill gives an old success's copy, so one
  * payment is one `payments` row whichever shape reported it. */
-const paymentSucceeded = (event: Succeeded): CrmStandardEvent => {
-  const p = event.payload;
-  return {
-    name: 'payment_succeeded',
-    payload: {
-      transaction_id: event.id,
-      payment_kind: PAYMENT_KIND[event.name],
-      subscription_id: event.aggregateId,
-      checkout_session_id: p.checkoutSessionId,
-      charge_origin: p.chargeKind,
-      amount_minor: p.amount,
-      currency: p.currency,
-      credits_period: p.creditsPeriod,
-      period: p.period,
-      // The catalog's instants are present or absent, never null.
-      period_start: p.periodStart ?? undefined,
-      period_end: p.periodEnd ?? undefined,
-      next_payment_date: p.nextPaymentDate ?? undefined,
-      method: p.method,
-      recurring: p.recurring,
-      correlation_id: event.correlationId,
-      next_amount_minor: p.nextAmount,
-      card_check_first_charge: p.cardCheckFirstCharge,
-      metadata: p.metadata,
-    },
-  };
-};
+const paymentSucceeded = (
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof SinglePurchase>,
+): CrmStandardEvent => ({
+  name: 'payment_succeeded',
+  payload: {
+    transaction_id: event.id,
+    payment_kind: PAYMENT_KIND[event.name as keyof typeof PAYMENT_KIND],
+    subscription_id: event.aggregateId,
+    checkout_session_id: p.checkoutSessionId,
+    charge_origin: p.chargeKind,
+    amount_minor: p.amount,
+    currency: p.currency,
+    credits_period: p.creditsPeriod,
+    period: p.period,
+    // The catalog's instants are present or absent, never null.
+    period_start: p.periodStart ?? undefined,
+    period_end: p.periodEnd ?? undefined,
+    next_payment_date: p.nextPaymentDate ?? undefined,
+    method: p.method,
+    recurring: p.recurring,
+    correlation_id: event.correlationId,
+    next_amount_minor: p.nextAmount,
+    card_check_first_charge: p.cardCheckFirstCharge,
+    metadata: p.metadata,
+    source: p.source,
+    cycles: p.cycles,
+  },
+});
+
+const CheckoutFailed = Schema.Struct({
+  amount: opt(Schema.Int),
+  currency: opt(CurrencySchema),
+  method: opt(Schema.Int),
+  reason: opt(Text),
+  source: opt(Text),
+  cycles: opt(Schema.Int),
+});
 
 /**
  * A declined checkout. `initial_payment_failed` is the first charge. A declined
@@ -101,45 +127,74 @@ const paymentSucceeded = (event: Succeeded): CrmStandardEvent => {
  * subscription ends, and this one is untouched, its link still payable.
  */
 const checkoutFailed = (
-  event: Of<'initial_payment_failed' | 'recurring_payment_failed'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof CheckoutFailed>,
 ): CrmStandardEvent => ({
   name: 'payment_failed',
   payload: {
     transaction_id: event.id,
     subscription_id: event.aggregateId,
-    reason: event.payload.reason,
-    amount_minor: event.payload.amount,
-    currency: event.payload.currency,
-    method: event.payload.method,
+    reason: p.reason,
+    amount_minor: p.amount,
+    currency: p.currency,
+    method: p.method,
     failure_stage:
       event.name === 'initial_payment_failed' ? 'initial' : undefined,
+    source: p.source,
+    cycles: p.cycles,
   },
 });
 
-const retryFailed = (event: Of<'charge_retry_failed'>): CrmStandardEvent => ({
+const RetryFailed = Schema.Struct({
+  attempt: opt(Schema.Int),
+  nextRetryDate: opt(Text),
+  reason: opt(Text),
+  amount: opt(Schema.Int),
+  currency: opt(CurrencySchema),
+  method: opt(Schema.Int),
+});
+
+const retryFailed = (
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof RetryFailed>,
+): CrmStandardEvent => ({
   name: 'payment_failed',
   payload: {
     transaction_id: event.id,
     subscription_id: event.aggregateId,
-    reason: event.payload.reason,
-    amount_minor: event.payload.amount,
-    currency: event.payload.currency,
-    method: event.payload.method,
-    attempt: event.payload.attempt,
-    next_retry_date: event.payload.nextRetryDate,
+    reason: p.reason,
+    amount_minor: p.amount,
+    currency: p.currency,
+    method: p.method,
+    attempt: p.attempt,
+    next_retry_date: p.nextRetryDate,
     failure_stage: 'retry',
   },
 });
 
+const WithReason = Schema.Struct({ reason: opt(Text) });
+
 /** The ladder ran out, or a soft cancel reached its due date (`reason: 'cancelled'`). */
-const renewalFailed = (event: Of<'renewal_failed'>): CrmStandardEvent => ({
+const renewalFailed = (
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof WithReason>,
+): CrmStandardEvent => ({
   name: 'payment_failed',
   payload: {
     transaction_id: event.id,
     subscription_id: event.aggregateId,
-    reason: event.payload.reason,
+    reason: p.reason,
     failure_stage: 'renewal',
   },
+});
+
+const Refunded = Schema.Struct({
+  amount: Schema.Int,
+  currency: CurrencySchema,
+  originalEventId: Text,
+  source: opt(Text),
+  orderReference: opt(Text),
+  reason: opt(Text),
 });
 
 /**
@@ -148,76 +203,121 @@ const renewalFailed = (event: Of<'renewal_failed'>): CrmStandardEvent => ({
  * `original_event_id`; a refund the registry rejects is refused outright. So those ride
  * along as extra keys, which the catalog lets pass.
  */
-const paymentRefunded = (event: Of<'payment_refunded'>): CrmStandardEvent => ({
+const paymentRefunded = (
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof Refunded>,
+): CrmStandardEvent => ({
   name: 'payment_refunded',
   payload: {
     transaction_id: event.id,
-    original_transaction_id: event.payload.originalEventId,
-    amount_minor: event.payload.amount,
-    currency: event.payload.currency,
-    reason: event.payload.reason,
-    source: event.payload.source,
-    amount: event.payload.amount,
-    order_reference: event.payload.orderReference,
-    original_event_id: event.payload.originalEventId,
+    original_transaction_id: p.originalEventId,
+    amount_minor: p.amount,
+    currency: p.currency,
+    reason: p.reason,
+    source: p.source,
+    amount: p.amount,
+    order_reference: p.orderReference,
+    original_event_id: p.originalEventId,
   },
 });
 
+const Deferred = Schema.Struct({
+  newPeriodEnd: Text,
+  days: Schema.Int,
+  reason: opt(Text),
+  revision: opt(Schema.Int),
+});
+
 const subscriptionDeferred = (
-  event: Of<'payment_deferred'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof Deferred>,
 ): CrmStandardEvent => ({
   name: 'subscription_deferred',
   payload: {
     subscription_id: event.aggregateId,
-    new_period_end: event.payload.newPeriodEnd,
-    days: event.payload.days,
-    reason: event.payload.reason,
-    revision: event.payload.revision,
+    new_period_end: p.newPeriodEnd,
+    days: p.days,
+    reason: p.reason,
+    revision: p.revision,
   },
 });
 
 const renewalCancelled = (
-  event: Of<'payment_cancelled'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof WithReason>,
 ): CrmStandardEvent => ({
   name: 'renewal_cancelled',
-  payload: { subscription_id: event.aggregateId, reason: event.payload.reason },
+  payload: { subscription_id: event.aggregateId, reason: p.reason },
 });
 
-const subscriptionReactivated = (
-  event: Of<'payment_reactivated'>,
-): CrmStandardEvent => ({
+const subscriptionReactivated = (event: StoredEvent): CrmStandardEvent => ({
   name: 'subscription_reactivated',
   payload: { subscription_id: event.aggregateId },
 });
 
+const ManualRequired = Schema.Struct({
+  paymentId: Text,
+  amount: Schema.Int,
+  currency: CurrencySchema,
+  method: Schema.Int,
+  checkoutUrl: Text,
+  dueDate: Text,
+  windowExpiresAt: Text,
+  attempt: opt(Schema.Int),
+  nextRetryDate: opt(Text),
+  cycleOptions: opt(Schema.Array(Schema.Int)),
+});
+
 const paymentActionRequired = (
-  event: Of<'payment_manual_required'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof ManualRequired>,
 ): CrmStandardEvent => ({
   name: 'payment_action_required',
   payload: {
     subscription_id: event.aggregateId,
-    payment_id: event.payload.paymentId,
-    amount_minor: event.payload.amount,
-    currency: event.payload.currency,
-    method: event.payload.method,
-    checkout_url: event.payload.checkoutUrl,
-    due_date: event.payload.dueDate,
-    window_expires_at: event.payload.windowExpiresAt,
+    payment_id: p.paymentId,
+    amount_minor: p.amount,
+    currency: p.currency,
+    method: p.method,
+    checkout_url: p.checkoutUrl,
+    due_date: p.dueDate,
+    window_expires_at: p.windowExpiresAt,
+    attempt: p.attempt,
+    next_retry_date: p.nextRetryDate,
+    cycle_options: p.cycleOptions,
   },
 });
 
+const CardCheckSubject = {
+  checkoutSessionId: Text,
+  metadata: opt(Schema.NullOr(Metadata)),
+};
+
+const CardChecked = Schema.Struct({
+  ...CardCheckSubject,
+  currency: CurrencySchema,
+  nextAmount: Schema.Int,
+  nextPaymentDate: Text,
+  period: opt(Text),
+  source: opt(Text),
+  cardCheckMethod: opt(Text),
+});
+
 const cardChecked = (
-  event: Of<'subscription_card_checked'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof CardChecked>,
 ): CrmStandardEvent => ({
   name: 'card_checked',
   payload: {
     subscription_id: event.aggregateId,
-    checkout_session_id: event.payload.checkoutSessionId,
-    currency: event.payload.currency,
-    next_amount_minor: event.payload.nextAmount,
-    next_payment_date: event.payload.nextPaymentDate ?? undefined,
-    period: event.payload.period,
-    metadata: event.payload.metadata,
+    checkout_session_id: p.checkoutSessionId,
+    currency: p.currency,
+    next_amount_minor: p.nextAmount,
+    next_payment_date: p.nextPaymentDate,
+    period: p.period,
+    metadata: p.metadata,
+    source: p.source,
+    card_check_method: p.cardCheckMethod,
   },
 });
 
@@ -225,111 +325,130 @@ const cardChecked = (
  * The card-check outcomes are filed under the session: no subscription exists for them,
  * and `aggregateId` is the session (the same value the CRM's backfill gives old rows).
  */
+const CardCheckFailed = Schema.Struct({
+  ...CardCheckSubject,
+  reason: Text,
+  cardCheckMethod: opt(Text),
+});
+
 const cardCheckDeclined = (
-  event: Of<'card_check_failed'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof CardCheckFailed>,
 ): CrmStandardEvent => ({
   name: 'card_check_declined',
   payload: {
     subscription_id: event.aggregateId,
-    checkout_session_id: event.payload.checkoutSessionId,
-    reason: event.payload.reason,
-    metadata: event.payload.metadata,
+    checkout_session_id: p.checkoutSessionId,
+    reason: p.reason,
+    metadata: p.metadata,
+    card_check_method: p.cardCheckMethod,
   },
 });
 
+const CardCheckAnomaly = Schema.Struct({
+  ...CardCheckSubject,
+  status: optNullText,
+  reasonCode: opt(Schema.Unknown),
+  tokenPresent: opt(Schema.Boolean),
+});
+
 const cardCheckUnclear = (
-  event: Of<'card_check_anomaly'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof CardCheckAnomaly>,
 ): CrmStandardEvent => ({
   name: 'card_check_unclear',
   payload: {
     subscription_id: event.aggregateId,
-    checkout_session_id: event.payload.checkoutSessionId,
-    status: event.payload.status,
-    reason_code: event.payload.reasonCode,
-    token_present: event.payload.tokenPresent,
-    metadata: event.payload.metadata,
+    checkout_session_id: p.checkoutSessionId,
+    status: p.status,
+    reason_code: p.reasonCode,
+    token_present: p.tokenPresent,
+    metadata: p.metadata,
   },
 });
 
+const CardCheckRefundFailed = Schema.Struct({
+  ...CardCheckSubject,
+  orderReference: Text,
+  amount: Schema.Int,
+  currency: CurrencySchema,
+  reasonCode: opt(Schema.Unknown),
+  outcomeUncertain: opt(Schema.Boolean),
+});
+
 const cardCheckUnrefunded = (
-  event: Of<'card_check_refund_failed'>,
+  event: StoredEvent,
+  p: Schema.Schema.Type<typeof CardCheckRefundFailed>,
 ): CrmStandardEvent => ({
   name: 'card_check_unrefunded',
   payload: {
     subscription_id: event.aggregateId,
-    checkout_session_id: event.payload.checkoutSessionId,
-    order_reference: event.payload.orderReference,
-    amount_minor: event.payload.amount,
-    currency: event.payload.currency,
-    reason_code: event.payload.reasonCode,
-    outcome_uncertain: event.payload.outcomeUncertain,
-    metadata: event.payload.metadata,
+    checkout_session_id: p.checkoutSessionId,
+    order_reference: p.orderReference,
+    amount_minor: p.amount,
+    currency: p.currency,
+    reason_code: p.reasonCode,
+    outcome_uncertain: p.outcomeUncertain,
+    metadata: p.metadata,
   },
 });
 
+/** Where a stored payload misses what a builder needs: the failing paths only, never the
+ * values (a payload can carry a contact's metadata). */
+const pathsOf = (error: ParseResult.ParseError): string =>
+  ParseResult.ArrayFormatter.formatErrorSync(error)
+    .map((issue) => `${issue.path.join('.') || '(payload)'} (${issue._tag})`)
+    .join(', ');
+
+type Build = (event: StoredEvent) => Either.Either<CrmStandardEvent, string>;
+
+const reading =
+  <A, I>(
+    payload: Schema.Schema<A, I>,
+    build: (event: StoredEvent, read: A) => CrmStandardEvent,
+  ): Build =>
+  (event) =>
+    Either.match(Schema.decodeUnknownEither(payload)(event.payload), {
+      onLeft: (error) => Either.left(pathsOf(error)),
+      onRight: (read) => Either.right(build(event, read)),
+    });
+
 /**
- * Billing's events the CRM receives under a standard name, each with the builder of that
+ * Billing's events the CRM receives under a standard name, each with the reader of that
  * name's payload. An event kind absent here has no standard name yet and goes to the CRM
  * as billing's own kind.
  */
-const STANDARD_BUILDERS = {
-  initial_payment_succeeded: paymentSucceeded,
-  recurring_payment_succeeded: paymentSucceeded,
-  one_time_purchase_succeeded: paymentSucceeded,
-  initial_payment_failed: checkoutFailed,
-  recurring_payment_failed: checkoutFailed,
-  charge_retry_failed: retryFailed,
-  renewal_failed: renewalFailed,
-  payment_refunded: paymentRefunded,
-  payment_deferred: subscriptionDeferred,
-  payment_cancelled: renewalCancelled,
-  payment_reactivated: subscriptionReactivated,
-  payment_manual_required: paymentActionRequired,
-  subscription_card_checked: cardChecked,
-  card_check_failed: cardCheckDeclined,
-  card_check_anomaly: cardCheckUnclear,
-  card_check_refund_failed: cardCheckUnrefunded,
-} as const satisfies {
-  readonly [N in EventName]?: (event: Of<N>) => CrmStandardEvent;
-};
+const STANDARD_SOURCES = {
+  initial_payment_succeeded: reading(SubscriptionPayment, paymentSucceeded),
+  recurring_payment_succeeded: reading(SubscriptionPayment, paymentSucceeded),
+  one_time_purchase_succeeded: reading(SinglePurchase, paymentSucceeded),
+  initial_payment_failed: reading(CheckoutFailed, checkoutFailed),
+  recurring_payment_failed: reading(CheckoutFailed, checkoutFailed),
+  charge_retry_failed: reading(RetryFailed, retryFailed),
+  renewal_failed: reading(WithReason, renewalFailed),
+  payment_refunded: reading(Refunded, paymentRefunded),
+  payment_deferred: reading(Deferred, subscriptionDeferred),
+  payment_cancelled: reading(WithReason, renewalCancelled),
+  payment_reactivated: (event) => Either.right(subscriptionReactivated(event)),
+  payment_manual_required: reading(ManualRequired, paymentActionRequired),
+  subscription_card_checked: reading(CardChecked, cardChecked),
+  card_check_failed: reading(CardCheckFailed, cardCheckDeclined),
+  card_check_anomaly: reading(CardCheckAnomaly, cardCheckUnclear),
+  card_check_refund_failed: reading(CardCheckRefundFailed, cardCheckUnrefunded),
+} as const satisfies Partial<Readonly<Record<EventName, Build>>>;
 
-export type StandardSourceName = keyof typeof STANDARD_BUILDERS;
+export type StandardSourceName = keyof typeof STANDARD_SOURCES;
 
 export const isStandardSource = <E extends { readonly name: EventName }>(
   event: E,
 ): event is E & { readonly name: StandardSourceName } =>
-  Object.hasOwn(STANDARD_BUILDERS, event.name);
+  Object.hasOwn(STANDARD_SOURCES, event.name);
 
-/** The domain variants that have a standard name: what a stored one is checked against. */
-export const StandardSourceEvent = Schema.Union(
-  InitialPaymentSucceededEvent,
-  RecurringPaymentSucceededEvent,
-  OneTimePurchaseSucceededEvent,
-  InitialPaymentFailedEvent,
-  RecurringPaymentFailedEvent,
-  ChargeRetryFailedEvent,
-  RenewalFailedEvent,
-  PaymentRefundedEvent,
-  PaymentDeferredEvent,
-  PaymentCancelledEvent,
-  PaymentReactivatedEvent,
-  PaymentManualRequiredEvent,
-  SubscriptionCardCheckedEvent,
-  CardCheckFailedEvent,
-  CardCheckAnomalyEvent,
-  CardCheckRefundFailedEvent,
-);
-
-export type StandardSourceEvent = Schema.Schema.Type<
-  typeof StandardSourceEvent
->;
-
-/** The standard event the CRM receives for a billing event that has one. */
+/**
+ * The standard event the CRM receives for a stored billing event that has one, or the
+ * paths of its payload that miss what the standard name requires.
+ */
 export const crmStandardEvent = (
-  event: StandardSourceEvent,
-): CrmStandardEvent =>
-  // The record pairs each name with the builder of exactly that variant; TypeScript cannot
-  // correlate the two through the union, so the lookup is widened here, once.
-  (STANDARD_BUILDERS[event.name] as (e: typeof event) => CrmStandardEvent)(
-    event,
-  );
+  event: StoredEvent & { readonly name: StandardSourceName },
+): Either.Either<CrmStandardEvent, string> =>
+  STANDARD_SOURCES[event.name](event);

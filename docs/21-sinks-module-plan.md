@@ -410,7 +410,7 @@ SendPulse or email with deliveries in flight therefore gives one `DEAD_LETTER` a
 pending event, where before each message ended as a quiet success with its delivery
 marked failed.
 
-| CRM answer | money names: `payment_succeeded`, `payment_refunded` (§14.3) | every other kind |
+| CRM answer | money names: `payment_succeeded`, `payment_refunded` (§14.3) | every other kind (bar the names §14.3 retries on `unregistered`) |
 |---|---|---|
 | 2xx, `validated` | delivered | delivered |
 | 2xx, `unregistered` | permanent | delivered |
@@ -453,18 +453,18 @@ CRM's vocabulary is applied at the CRM's delivery boundary, like the snake_case 
 
 | Stored kind | Posted as | Fields |
 |---|---|---|
-| `initial_payment_succeeded` / `recurring_payment_succeeded` / `one_time_purchase_succeeded` | `payment_succeeded` | `transaction_id` = the event `id`; `payment_kind` `initial` / `recurring` / `one_time`; `subscription_id` = `aggregateId`; `amount_minor`, `currency`, `period`, `method`, `recurring`, `charge_origin` (= `chargeKind`), `checkout_session_id`, `credits_period`, `period_start` / `period_end` / `next_payment_date` (absent when null), `next_amount_minor`, `card_check_first_charge`, `metadata`, `correlation_id` |
-| `initial_payment_failed` | `payment_failed` | `failure_stage: initial`; `transaction_id`, `subscription_id`, `reason`, `amount_minor`, `currency`, `method` |
+| `initial_payment_succeeded` / `recurring_payment_succeeded` / `one_time_purchase_succeeded` | `payment_succeeded` | `transaction_id` = the event `id`; `payment_kind` `initial` / `recurring` / `one_time`; `subscription_id` = `aggregateId`; `amount_minor`, `currency`, `period`, `method`, `recurring`, `charge_origin` (= `chargeKind`), `checkout_session_id`, `credits_period`, `period_start` / `period_end` / `next_payment_date` (absent when null), `next_amount_minor`, `card_check_first_charge`, `metadata`, `correlation_id`; extra: `source`, `cycles` |
+| `initial_payment_failed` | `payment_failed` | `failure_stage: initial`; `transaction_id`, `subscription_id`, `reason`, `amount_minor`, `currency`, `method`; extra: `source`, `cycles`. `subscription_id` is `aggregateId`: the matched subscription, else (a first checkout has none yet) the charge's order reference, which is the checkout session id |
 | `recurring_payment_failed` | `payment_failed` | the same, **no** `failure_stage`: a declined prolongation leaves the subscription running, and the catalog's `renewal` says it ends |
-| `charge_retry_failed` | `payment_failed` | `failure_stage: retry`, `attempt`, `next_retry_date`, money and method |
+| `charge_retry_failed` | `payment_failed` | `failure_stage: retry`, `attempt`, `next_retry_date`, money and method (absent on rows stored before billing recorded them) |
 | `renewal_failed` | `payment_failed` | `failure_stage: renewal`, `reason` (`cancelled` for a soft cancel's lapse) |
 | `payment_refunded` | `payment_refunded` | `transaction_id` = the refund event `id`, `original_transaction_id` = the reversed success's id, `amount_minor`, `currency`, `reason`, `source`; plus `amount`, `order_reference`, `original_event_id` while the CRM still judges the name by its registry entry |
 | `payment_deferred` | `subscription_deferred` | `subscription_id`, `new_period_end`, `days`, `reason`, `revision` |
 | `payment_cancelled` | `renewal_cancelled` | `subscription_id`, `reason` |
 | `payment_reactivated` | `subscription_reactivated` | `subscription_id` |
-| `payment_manual_required` | `payment_action_required` | `subscription_id`, `payment_id`, `amount_minor`, `currency`, `method`, `checkout_url`, `due_date`, `window_expires_at` |
-| `subscription_card_checked` | `card_checked` | `subscription_id`, `checkout_session_id`, `currency`, `next_amount_minor`, `next_payment_date`, `period`, `metadata` |
-| `card_check_failed` | `card_check_declined` | `subscription_id` (= `aggregateId`, the session), `checkout_session_id`, `reason`, `metadata` |
+| `payment_manual_required` | `payment_action_required` | `subscription_id`, `payment_id`, `amount_minor`, `currency`, `method`, `checkout_url`, `due_date`, `window_expires_at`; extra: `attempt`, `next_retry_date`, `cycle_options` |
+| `subscription_card_checked` | `card_checked` | `subscription_id`, `checkout_session_id`, `currency`, `next_amount_minor`, `next_payment_date`, `period`, `metadata`; extra: `source`, `card_check_method` |
+| `card_check_failed` | `card_check_declined` | `subscription_id` (= `aggregateId`, the session), `checkout_session_id`, `reason`, `metadata`; extra: `card_check_method` |
 | `card_check_anomaly` | `card_check_unclear` | `subscription_id` (the session), `checkout_session_id`, `status`, `reason_code`, `token_present`, `metadata` |
 | `card_check_refund_failed` | `card_check_unrefunded` | `subscription_id` (the session), `checkout_session_id`, `order_reference`, `amount_minor`, `currency`, `reason_code`, `outcome_uncertain`, `metadata` |
 
@@ -472,10 +472,18 @@ Kinds without a catalog name keep their own name and snake_cased payload: `payme
 `subscription_migrated`, `charge_deferred`, `upcoming_charge`, `method_changed`,
 `external_user_id_changed`, `card_change_succeeded`, `card_change_failed`.
 
-A stored event with a standard name is checked against its domain variant first; one that
-does not fit fails permanently and is never posted (a billing defect re-sending cannot fix).
+"Extra" keys are not in the catalog; it lets them pass, and the CRM keeps the payload whole
+(`payments.raw`), so billing's record of the fact reaches it in full.
+
+A stored event with a standard name is read for what its standard name requires, not
+against today's domain variant: a field the catalog requires must be there, every other
+field is optional, so rows stored before billing added a field (`nextAmount`, `revision`,
+the retry's money) still go out. One that lacks a required field fails permanently and is
+never posted (a billing defect re-sending cannot fix); the message names the failing paths,
+never the values.
 §14.2 applies by the posted name: `payment_succeeded` and `payment_refunded` are the money
-names; `card_checked`, `card_check_declined`, `card_check_unclear`,
-`card_check_unrefunded` and a `subscription_deferred` with `reason: handover` retry on
-`unregistered`. `modules/sinks/test/crm-catalog.ts` is billing's copy of the catalog
+names; `payment_failed`, `card_checked`, `card_check_declined`, `card_check_unclear`,
+`card_check_unrefunded` and a `subscription_deferred` with `reason: handover` count only as
+`validated` and retry on `unregistered` (a CRM that has not switched the name to its
+catalog yet must not make billing mark it delivered). `modules/sinks/test/crm-catalog.ts` is billing's copy of the catalog
 schemas for these names; every posted body is decoded against it in the tests.

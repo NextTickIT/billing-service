@@ -422,3 +422,77 @@ describe('what the CRM receives from each billing builder', () => {
     expect(body.payload).not.toHaveProperty('next_payment_date');
   });
 });
+
+/** A row as an older billing stored it: today's event without the fields added since. */
+const legacy = (
+  event: DomainEvent,
+  missing: readonly string[],
+  name: string = event.name,
+): StoredEvent => {
+  const row = stored(event);
+  return {
+    ...row,
+    name: name as StoredEvent['name'],
+    payload: Object.fromEntries(
+      Object.entries(row.payload).filter(([key]) => !missing.includes(key)),
+    ),
+  };
+};
+
+const postedRow = (row: StoredEvent): Posted =>
+  JSON.parse(JSON.stringify(Either.getOrThrow(crmBody(row)))) as Posted;
+
+const LEGACY: readonly (readonly [string, StoredEvent])[] = [
+  [
+    'a recurring success stored before nextAmount',
+    legacy(firstPayment, ['nextAmount'], 'recurring_payment_succeeded'),
+  ],
+  [
+    'an operator defer stored before revision',
+    legacy(
+      paymentDeferred(
+        {
+          paymentId: PAYMENT_ID,
+          externalUserId: CONTACT,
+          newPeriodEnd: '2027-01-05T09:00:00.000Z',
+          days: 7,
+          at: PAID_AT.getTime(),
+          revision: 1,
+        },
+        PAID_AT,
+      ),
+      ['revision'],
+    ),
+  ],
+  [
+    'a failed retry stored before its money and method',
+    legacy(
+      chargeRetryFailed(
+        payment,
+        {
+          attempt: 2,
+          nextRetryDate: new Date('2026-12-31T09:00:00.000Z'),
+          reason: 'Insufficient funds',
+        },
+        PERIOD_END,
+      ),
+      ['amount', 'currency', 'method'],
+    ),
+  ],
+];
+
+describe('what the CRM receives for a row an older billing stored', () => {
+  it.each(LEGACY)('%s still fits the CRM catalog', (_label, row) => {
+    const body = postedRow(row);
+
+    expect(() => decodeStandard(body.name, body.payload)).not.toThrow();
+  });
+
+  it('a row missing a field the catalog requires is refused, not sent', () => {
+    const row = legacy(firstPayment, ['amount']);
+
+    const body = crmBody(row);
+
+    expect(Either.isLeft(body)).toBe(true);
+  });
+});

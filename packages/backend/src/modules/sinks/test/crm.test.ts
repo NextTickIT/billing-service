@@ -156,6 +156,7 @@ const KINDS: readonly (readonly [
       recurring: true,
       next_amount_minor: 120000,
       metadata: null,
+      source: 'wayforpay_callback',
       ...SUBJECT,
     },
   ],
@@ -193,6 +194,7 @@ const KINDS: readonly (readonly [
       next_amount_minor: 150000,
       card_check_first_charge: true,
       metadata: { planCode: 'half_year' },
+      source: 'wayforpay_charge',
       ...SUBJECT,
     },
   ],
@@ -260,6 +262,7 @@ const KINDS: readonly (readonly [
       recurring: false,
       next_amount_minor: null,
       metadata: null,
+      source: 'wayforpay_callback',
       ...SUBJECT,
     },
   ],
@@ -282,6 +285,7 @@ const KINDS: readonly (readonly [
       currency: 0,
       method: 0,
       failure_stage: 'initial',
+      source: 'wayforpay_callback',
       ...SUBJECT,
     },
   ],
@@ -305,6 +309,7 @@ const KINDS: readonly (readonly [
       amount_minor: 150000,
       currency: 0,
       method: 0,
+      source: 'wayforpay_callback',
       ...SUBJECT,
     },
   ],
@@ -389,6 +394,9 @@ const KINDS: readonly (readonly [
       checkout_url: 'https://pay.example.test/c/chk_1',
       due_date: '2026-03-01T00:00:00.000Z',
       window_expires_at: '2026-03-04T00:00:00.000Z',
+      attempt: 1,
+      next_retry_date: '2026-03-02T00:00:00.000Z',
+      cycle_options: [1],
       ...SUBJECT,
     },
   ],
@@ -557,6 +565,8 @@ const KINDS: readonly (readonly [
       next_payment_date: '2026-04-01T00:00:00.000Z',
       period: 'P4W',
       metadata: null,
+      source: 'wayforpay_callback',
+      card_check_method: 'charge_refund',
       ...SUBJECT,
     },
   ],
@@ -574,6 +584,7 @@ const KINDS: readonly (readonly [
       checkout_session_id: 'chk_cc',
       reason: 'late',
       metadata: null,
+      card_check_method: 'lookup',
       ...SUBJECT,
     },
   ],
@@ -751,15 +762,31 @@ describe('crmBody — what the payload carries', () => {
     expect(body.external_user_id).toBe(null);
   });
 
-  it('refuses a standard-named event whose stored payload does not fit its variant', () => {
+  it('refuses a standard-named event that lacks what its standard name requires', () => {
     const body = crmBody(
       event({ name: 'payment_refunded', payload: { amount: 1 } }),
     );
 
     expect(Either.isLeft(body)).toBe(true);
     expect(JSON.stringify(body)).toContain(
-      'stored payment_refunded evt_k1:succeeded does not fit its domain schema',
+      'stored payment_refunded evt_k1:succeeded lacks what its standard name requires: currency',
     );
+  });
+
+  it('names the failing path of a refused payload, never its values', () => {
+    const body = crmBody(
+      event({
+        name: 'payment_refunded',
+        payload: {
+          amount: 'secret-amount',
+          currency: 0,
+          originalEventId: 'evt_k0:succeeded',
+        },
+      }),
+    );
+
+    expect(JSON.stringify(body)).toContain('amount');
+    expect(JSON.stringify(body)).not.toContain('secret-amount');
   });
 });
 
@@ -878,7 +905,8 @@ describe('makeCrmConnector — what the CRM stored', () => {
     ['payment_refunded', 'unregistered', PERMANENT],
     ['payment_refunded', 'rejected', PERMANENT],
     ['renewal_failed', 'validated', DELIVERED],
-    ['renewal_failed', 'unregistered', DELIVERED],
+    // payment_failed waits for the CRM's switch to its catalog, like the card-check names.
+    ['renewal_failed', 'unregistered', RETRYABLE],
     ['renewal_failed', 'rejected', PERMANENT],
     ['upcoming_charge', 'validated', DELIVERED],
     ['upcoming_charge', 'unregistered', DELIVERED],
@@ -1007,7 +1035,7 @@ describe('makeCrmConnector — the handover defer', () => {
     // Only a payment_deferred is a handover defer, whatever another payload says.
     [
       'a "handover" reason on another kind',
-      'renewal_failed',
+      'payment_cancelled',
       handover,
       'unregistered',
       DELIVERED,
