@@ -40,7 +40,7 @@ interface CrmStub {
   readonly url: string;
   /** How many POSTs reached the stub. */
   readonly posts: () => number;
-  /** `name|charge_kind` of every body received in full, in arrival order. */
+  /** `name|charge_origin` of every body received in full, in arrival order. */
   readonly received: () => readonly string[];
   readonly close: () => Promise<void>;
 }
@@ -57,9 +57,9 @@ const startCrmStub = async (handler: Handler): Promise<CrmStub> => {
     req.on('end', () => {
       const body = JSON.parse(raw) as {
         name: string;
-        payload: { charge_kind?: string };
+        payload: { charge_origin?: string };
       };
-      received.push(`${body.name}|${body.payload.charge_kind ?? ''}`);
+      received.push(`${body.name}|${body.payload.charge_origin ?? ''}`);
     });
     handler(req, res);
   });
@@ -162,7 +162,7 @@ const rejectedMoneyEventDeadLetters: EffectScenario = {
         [deliveryStatusSql('crm'), 'failed', 'the CRM delivery is failed'],
         [
           `SELECT error->>'message' FROM attempts a JOIN messages m ON m.id = a."messageId" JOIN event_deliveries d ON d.id::text = m.payload->>'deliveryId' WHERE d.sink = 'crm'`,
-          'crm: crm stored recurring_payment_succeeded as rejected (event crm_evt_1)',
+          'crm: crm stored payment_succeeded as rejected (event crm_evt_1)',
           'the attempt says why',
         ],
         [
@@ -338,7 +338,7 @@ const quarantineSkippedBindSent: EffectScenario = {
 
         assert.deepEqual(
           crm.received(),
-          ['recurring_payment_succeeded|scheduled'],
+          ['payment_succeeded|scheduled'],
           'exactly one POST: the bound success event',
         );
       });

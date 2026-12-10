@@ -4,6 +4,12 @@ import { Duration, Effect, Either, Schema } from 'effect';
 import { isTransientStatus } from '@/infra/http/retry.js';
 import type { RateLimiter } from '@/infra/rate-limiter.js';
 import { SinkError, type SinkConnector } from '@/infra/sinks.js';
+import {
+  type CrmStandardName,
+  crmStandardEvent,
+  isStandardSource,
+  type StandardSourceName,
+} from '@/modules/sinks/crm-standard.js';
 import type { FetchLike } from '@/modules/sinks/sendpulse.js';
 import { snakeCaseKeys } from '@/modules/sinks/snake-case.js';
 
@@ -23,6 +29,9 @@ import { snakeCaseKeys } from '@/modules/sinks/snake-case.js';
  * billing kind's payload — so a body with them only at the top level is stored
  * `rejected`. The top-level copies, and `idempotency_key`, stay for any reader that keys
  * on the envelope; the CRM ignores them.
+ *
+ * A fact the CRM's standard catalog names goes out under that name and its fields
+ * (`crm-standard.ts`, docs/21 §14.3); any other kind keeps billing's own name.
  *
  * No `*_formatted` twins. Those exist because a SendPulse flow drops a value straight
  * into a sentence; the CRM renders its own UI from the canonical instant and duration, and
@@ -64,24 +73,67 @@ const failWith = (
   message: string,
 ): Effect.Effect<never, CrmFail> => Effect.fail({ retry, message });
 
-/** The wire body: the envelope, renamed. Exported so a test asserts the contract. */
-export const crmBody = (event: StoredEvent): unknown =>
-  snakeCaseKeys({
-    id: event.id,
-    idempotencyKey: event.idempotencyKey,
-    name: event.name,
-    occurredAt: event.occurredAt.toISOString(),
-    correlationId: event.correlationId,
-    externalUserId: event.externalUserId,
-    aggregateId: event.aggregateId,
-    // The subject fields are spread LAST, so a payload key of the same name can never
-    // replace the envelope's subject: the CRM files the event under these two.
-    payload: {
-      ...event.payload,
-      aggregateId: event.aggregateId,
-      correlationId: event.correlationId,
-    },
+/** What billing POSTs: the stored envelope in snake_case, under the name the CRM files it. */
+export interface CrmBody {
+  readonly id: string;
+  readonly idempotency_key: string;
+  readonly name: string;
+  readonly occurred_at: string;
+  readonly correlation_id: string;
+  readonly external_user_id: string | null;
+  readonly aggregate_id: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+const envelopeOf = (
+  event: StoredEvent,
+  name: string,
+  payload: Readonly<Record<string, unknown>>,
+): CrmBody => ({
+  id: event.id,
+  idempotency_key: event.idempotencyKey,
+  name,
+  occurred_at: event.occurredAt.toISOString(),
+  correlation_id: event.correlationId,
+  external_user_id: event.externalUserId,
+  aggregate_id: event.aggregateId,
+  // The subject fields are spread LAST, so a payload key of the same name can never
+  // replace the envelope's subject: the CRM files the event under these two.
+  payload: {
+    ...payload,
+    aggregate_id: event.aggregateId,
+    correlation_id: event.correlationId,
+  },
+});
+
+/**
+ * An event with a standard name is read for what that name requires. A stored row that
+ * lacks it is a billing defect the operator must see: re-sending it cannot fix it. The
+ * message names the failing paths, never the values.
+ */
+const standardBody = (
+  event: StoredEvent & { readonly name: StandardSourceName },
+): Either.Either<CrmBody, string> =>
+  Either.match(crmStandardEvent(event), {
+    onLeft: (paths) =>
+      Either.left(
+        `stored ${event.name} ${event.id} lacks what its standard name requires: ${paths}`,
+      ),
+    onRight: (standard) =>
+      Either.right(envelopeOf(event, standard.name, standard.payload)),
   });
+
+/** The wire body. Exported so a test asserts the contract. */
+export const crmBody = (event: StoredEvent): Either.Either<CrmBody, string> =>
+  isStandardSource(event)
+    ? standardBody(event)
+    : Either.right(
+        envelopeOf(
+          event,
+          event.name,
+          snakeCaseKeys(event.payload) as Record<string, unknown>,
+        ),
+      );
 
 /** The CRM's 2xx answer (guildmaster `CrmEventAccepted`). */
 const CrmAccepted = Schema.parseJson(
@@ -95,52 +147,58 @@ const CrmAccepted = Schema.parseJson(
 type SchemaStatus = Schema.Schema.Type<typeof CrmAccepted>['schema_status'];
 
 /**
- * The kinds that move money. The CRM pays and attributes only on a `validated` row: one
+ * The names that move money. The CRM pays and attributes only on a `validated` row: one
  * stored `unregistered` or `rejected` is acknowledged and then never acted on. So for these
  * nothing but `validated` counts as delivered. A refund moves money back, and the reports
  * exclude a purchase only on a `validated` refund (docs/34).
  */
-const MONEY_KINDS: ReadonlySet<StoredEvent['name']> = new Set([
-  'initial_payment_succeeded',
-  'recurring_payment_succeeded',
-  'one_time_purchase_succeeded',
+const MONEY_NAMES: ReadonlySet<CrmStandardName> = new Set<CrmStandardName>([
+  'payment_succeeded',
   'payment_refunded',
 ]);
 
 /**
- * The card-check facts the CRM acts on (activate a migration, close an attempt, open a
- * case, show support a verify charge to refund by hand), and the handover defer it keys
- * its handover date on. Like the money kinds, only
- * `validated` counts. Unlike them, `unregistered` is retried: it means the CRM image
- * predates these kinds, and the fact must reach it once it is upgraded.
+ * The facts the CRM acts on only once its catalog checks them: the card-check outcomes
+ * (activate a migration, close an attempt, open a case, show support a verify charge to
+ * refund by hand), and `payment_failed` (a renewal's lapse retires a handover; the profile
+ * reads renewal and retry failures), plus the handover defer it keys its handover date on.
+ * Like the money names, only `validated` counts. Unlike them, `unregistered` is retried: it
+ * means the CRM has not switched the name to its catalog yet, and the fact must reach it
+ * once it does.
  */
-const CARD_CHECK_KINDS: ReadonlySet<StoredEvent['name']> = new Set([
-  'subscription_card_checked',
-  'card_check_failed',
-  'card_check_anomaly',
-  'card_check_refund_failed',
+const AWAITING_NAMES: ReadonlySet<CrmStandardName> = new Set<CrmStandardName>([
+  'payment_failed',
+  'card_checked',
+  'card_check_declined',
+  'card_check_unclear',
+  'card_check_unrefunded',
 ]);
 
-const isHandoverDefer = (event: StoredEvent): boolean =>
-  event.name === 'payment_deferred' && event.payload['reason'] === 'handover';
+/** Whether `name`, any posted name, is one of `names`. */
+const isOneOf = (names: ReadonlySet<CrmStandardName>, name: string): boolean =>
+  (names as ReadonlySet<string>).has(name);
 
-/** A kind that waits for an upgraded CRM rather than dead-lettering as `unregistered`. */
-const awaitsRegistration = (event: StoredEvent): boolean =>
-  CARD_CHECK_KINDS.has(event.name) || isHandoverDefer(event);
+const isHandoverDefer = (body: CrmBody): boolean =>
+  body.name === 'subscription_deferred' &&
+  body.payload['reason'] === 'handover';
 
-/** Is a stored `schema_status` a delivery, for this event? */
-const accepts = (event: StoredEvent, status: SchemaStatus): boolean =>
-  MONEY_KINDS.has(event.name) || awaitsRegistration(event)
+/** A name that waits for an upgraded CRM rather than dead-lettering as `unregistered`. */
+const awaitsRegistration = (body: CrmBody): boolean =>
+  isOneOf(AWAITING_NAMES, body.name) || isHandoverDefer(body);
+
+/** Is a stored `schema_status` a delivery, for this body? */
+const accepts = (body: CrmBody, status: SchemaStatus): boolean =>
+  isOneOf(MONEY_NAMES, body.name) || awaitsRegistration(body)
     ? status === 'validated'
     : status !== 'rejected';
 
 /** A 2xx the CRM stored as something other than a delivery: how it is retried. */
 const refusedAck = (
-  event: StoredEvent,
+  body: CrmBody,
   ack: { readonly event_id: string; readonly schema_status: SchemaStatus },
 ): Effect.Effect<void, CrmFail> => {
-  const message = `crm stored ${event.name} as ${ack.schema_status} (event ${ack.event_id})`;
-  if (!awaitsRegistration(event)) {
+  const message = `crm stored ${body.name} as ${ack.schema_status} (event ${ack.event_id})`;
+  if (!awaitsRegistration(body)) {
     return failWith('never', message);
   }
   return ack.schema_status === 'unregistered'
@@ -166,17 +224,14 @@ const retryForStatus = (status: number): Retry =>
     ? 'queue'
     : 'never';
 
-/** Judge a 2xx body against the event it acknowledges. */
-const judgeAck = (
-  event: StoredEvent,
-  raw: string,
-): Effect.Effect<void, CrmFail> =>
+/** Judge a 2xx answer against the body it acknowledges. */
+const judgeAck = (body: CrmBody, raw: string): Effect.Effect<void, CrmFail> =>
   Either.match(Schema.decodeUnknownEither(CrmAccepted)(raw), {
     // A proxy page or a truncated body says nothing about whether the CRM kept the
     // event; asking again is safe because the CRM dedupes on `id`.
     onLeft: () => failWith('queue', 'crm 2xx with an unreadable body'),
     onRight: (ack) =>
-      accepts(event, ack.schema_status) ? Effect.void : refusedAck(event, ack),
+      accepts(body, ack.schema_status) ? Effect.void : refusedAck(body, ack),
   });
 
 /**
@@ -200,7 +255,7 @@ const missingConfig = (client: CrmClient): readonly string[] =>
 
 const post = (
   client: CrmClient,
-  event: StoredEvent,
+  body: CrmBody,
 ): Effect.Effect<
   { readonly ok: boolean; readonly status: number; readonly raw: string },
   CrmFail
@@ -216,9 +271,9 @@ const post = (
             // The CRM dedupes on the body's `id`, never on this header. It stays so a
             // proxy or gateway in front of the CRM can collapse a retry without
             // parsing the body.
-            'Idempotency-Key': event.idempotencyKey,
+            'Idempotency-Key': body.idempotency_key,
           },
-          body: JSON.stringify(crmBody(event)),
+          body: JSON.stringify(body),
           signal,
         })
         // The body is read inside the same promise, so it is under the same deadline: a
@@ -246,17 +301,17 @@ const post = (
 
 const attempt = (
   client: CrmClient,
-  event: StoredEvent,
+  body: CrmBody,
 ): Effect.Effect<void, CrmFail> =>
   Effect.gen(function* () {
-    const res = yield* post(client, event);
+    const res = yield* post(client, body);
     if (!res.ok) {
       return yield* failWith(
         retryForStatus(res.status),
         `crm POST -> HTTP ${res.status.toString()}`,
       );
     }
-    yield* judgeAck(event, res.raw);
+    yield* judgeAck(body, res.raw);
   });
 
 const toSinkError = (f: CrmFail): SinkError =>
@@ -288,8 +343,15 @@ export const makeCrmConnector = (client: CrmClient): SinkConnector => ({
         }),
       );
     }
-    return client.rateLimiter
-      .limit(attempt(client, event))
-      .pipe(Effect.mapError(toSinkError));
+    return Either.match(crmBody(event), {
+      onLeft: (message) =>
+        Effect.fail(
+          toSinkError({ retry: 'never', message: `crm: ${message}` }),
+        ),
+      onRight: (body) =>
+        client.rateLimiter
+          .limit(attempt(client, body))
+          .pipe(Effect.mapError(toSinkError)),
+    });
   },
 });
