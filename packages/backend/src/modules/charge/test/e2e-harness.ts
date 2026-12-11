@@ -360,7 +360,8 @@ export const recordApproval = (
 ) =>
   Effect.flatMap(SqlClient.SqlClient, (sql) =>
     ledgerClaimAdvance(sql)(orderReference)(
-      advanceLocked(makePaymentRepo(sql), orderReference)(
+      // As the scheduler credits: any cancel present stays.
+      advanceLocked(makePaymentRepo(sql), orderReference, true)(
         sub.id,
         sub.period,
         new Date(),

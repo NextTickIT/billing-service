@@ -17,7 +17,7 @@ status (the 0/1/3/5/7 retry ladder).
 |---|---|---|
 | live (Active/PastDue) | before P + 14 d | at P (stacked) |
 | live | at or after P + 14 d | at the payment |
-| renewal failed, or cancelled (the cancel counts as withdrawn) | before P + 14 d | at P, as a fresh row; the session's `startsAt` does not move it |
+| renewal failed, or cancelled (the cancel counts as withdrawn) | before P + 14 d | at P, as a fresh row, or at a later future `startsAt` |
 | same | at or after P + 14 d | at the payment, or at a later `startsAt` |
 | same, but a card check created it and it never took money (P was the date the payer was paid elsewhere until) | — | at the payment |
 | none, or only one-time payments | — | at the payment, or at a later `startsAt` |
@@ -32,8 +32,11 @@ promise never hides the paid row (both end 7 Dec, paid 17 Dec → 7 Dec..4 Jan).
 
 A future `startsAt` is a planned first start, not a late payment: the CRM's WayForPay
 migration sets it to the payer's legacy paid-until, and it is the only caller that sets
-one. Nothing resumed at or after P + 14 d, so the planned start stands (P = 7 Dec, paid
-21 Dec, `startsAt` 25 Dec, P28D → 25 Dec..22 Jan); before P + 14 d the resumed P wins.
+one. Before P + 14 d the period starts at the later of the resumed P and the planned
+start, so paid time is never cut (P = 7 Dec, paid 17 Dec, `startsAt` 25 Dec, P28D →
+25 Dec..22 Jan; P = 20 Dec, paid 10 Dec, `startsAt` 15 Dec → 20 Dec..17 Jan). At or after
+P + 14 d nothing is resumed and the planned start stands (paid 21 Dec, `startsAt` 25 Dec →
+25 Dec..22 Jan).
 The general checkout API still accepts a future `startsAt` from any caller: that only the
 migration sets one is a fact about today's callers, and nothing enforces it.
 
