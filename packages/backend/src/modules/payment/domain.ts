@@ -207,9 +207,8 @@ export const resumableLapse = (
 /**
  * Where a new recurring checkout starts: the resumable lapse's old end, so a late payer
  * keeps the cadence the CRM counts (paid 17 Dec on a 7 Dec end → next charge 4 Jan, not
- * 14 Jan); null (from the payment) when there is none, when the period that ended there
- * was refunded (refunded time never resumes), or when that end was only a card check's
- * promise — the payer was paid elsewhere, billing never took their money.
+ * 14 Jan); null (from the payment) when there is none, or when that end was only a card
+ * check's promise — the payer was paid elsewhere, billing never took their money.
  */
 const lateCheckoutAnchor = (
   repo: PaymentRepo,
@@ -224,9 +223,7 @@ const lateCheckoutAnchor = (
             .resumeFacts(lapse.id)
             .pipe(
               Effect.map((facts) =>
-                facts.refunded || facts.unpaidCardCheck
-                  ? null
-                  : lapse.currentPeriodEnd,
+                facts.unpaidCardCheck ? null : lapse.currentPeriodEnd,
               ),
             ),
     ),
@@ -235,17 +232,16 @@ const lateCheckoutAnchor = (
 /**
  * The anchors of money credited onto an existing row (a checkout onto a live row, a
  * renewal, an arrears card change): stacked onto its end, unless the money lands once
- * quarantine has begun or a refund took back the time ending there — then, as on a lapsed
- * row, `length` counts from the payment (no promo: a live contact never stacks free
- * time). `length` is the whole credited duration (cycles already applied).
+ * quarantine has begun — then, as on a lapsed row, `length` counts from the payment (no
+ * promo: a live contact never stacks free time). `length` is the whole credited duration
+ * (cycles already applied).
  */
 export const creditAnchors = (
   row: Pick<Payment, 'currentPeriodStart' | 'currentPeriodEnd'>,
-  refunded: boolean,
   length: string,
   at: Date,
 ): AdvanceAnchor => {
-  if (refunded || !beforeQuarantine(row.currentPeriodEnd, at)) {
+  if (!beforeQuarantine(row.currentPeriodEnd, at)) {
     const end = addPeriod(at, length);
     return {
       currentPeriodStart: at,
@@ -254,97 +250,6 @@ export const creditAnchors = (
     };
   }
   return stackAnchors(row, length, at);
-};
-
-/** `creditAnchors` for a row, with the refund fact read under the caller's lock. */
-const creditOnto = (
-  repo: PaymentRepo,
-  row: Payment,
-  length: string,
-  at: Date,
-): Effect.Effect<AdvanceAnchor, SqlError.SqlError> =>
-  repo
-    .resumeFacts(row.id)
-    .pipe(
-      Effect.map((facts) => creditAnchors(row, facts.refunded, length, at)),
-    );
-
-/**
- * Record that the order behind `params` bought the end `ends.endAfter` (docs/35). A card
- * check bought nothing, and a charge with no order reference cannot be refunded by one.
- */
-const recordCredit = (
-  repo: PaymentRepo,
-  params: ApplyPaymentParams,
-  id: string,
-  ends: { readonly endBefore: Date | null; readonly endAfter: Date },
-): Effect.Effect<void, SqlError.SqlError> =>
-  params.moneyRef === undefined || params.firstCharge === 'card_check'
-    ? Effect.void
-    : repo.recordExtension(id, { orderRef: params.moneyRef, ...ends });
-
-/** What a refund does to the payment it reverses (`refundRevert`). `legacy`: an order
- * from before extensions were recorded bought the current end — only mark the period
- * refunded, the dates stay. `restore`: back to the end before the refunded extension,
- * which becomes current again, and cancelled at `at` as an explicit cancel is (a refund
- * means a cancel). `lapse`: nothing paid remains, the payment ends now. */
-export type RefundRevert =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'legacy' }
-  | {
-      readonly kind: 'restore';
-      readonly end: Date;
-      readonly currentExtensionId: string | null;
-      readonly at: Date;
-    }
-  | { readonly kind: 'lapse'; readonly at: Date };
-
-/** The refunded order's extension and the payment's current one, read under the
- * payment's row lock (`ChargeRepo.lockRefundTarget`). */
-export interface RefundTarget {
-  /** The extension that bought the payment's current end; null when none recorded. */
-  readonly currentExtensionId: string | null;
-  /** The refunded order's extension on this payment; null when it recorded none. */
-  readonly extensionId: string | null;
-  /** The end before the refunded extension; null when it created the payment. */
-  readonly endBefore: Date | null;
-  /** The extension current before the refunded one. */
-  readonly previousExtensionId: string | null;
-  /** No extension recorded since, and the refunded success is the payment's latest one
-   * that reported a window: a pre-extension order bought the current end. */
-  readonly legacyCurrent: boolean;
-}
-
-/**
- * A refund takes back the extension its money bought (OPERATOR 2026-12-11), decided by
- * identity, never by comparing dates: only when the refunded order's extension is the one
- * that bought the current end. A refund means a cancel (OPERATOR 2026-12-11): the payment
- * returns to the end it had before it and is cancelled from the refund moment, as an
- * explicit cancel is — access until that end, never charged again unless a later payment
- * withdraws the cancel. When that end is not after the refund (or the order created the
- * payment), nothing paid remains and the payment lapses at the refund. A refund of
- * any other extension — an older one, or one a newer payment stacked on — changes
- * nothing: taking a slice out of the middle is not decided.
- */
-export const refundRevert = (
-  target: RefundTarget,
-  refundAt: Date,
-): RefundRevert => {
-  if (target.extensionId === null) {
-    return target.legacyCurrent ? { kind: 'legacy' } : { kind: 'none' };
-  }
-  if (target.extensionId !== target.currentExtensionId) {
-    return { kind: 'none' };
-  }
-  return target.endBefore !== null &&
-    target.endBefore.getTime() > refundAt.getTime()
-    ? {
-        kind: 'restore',
-        end: target.endBefore,
-        currentExtensionId: target.previousExtensionId,
-        at: refundAt,
-      }
-    : { kind: 'lapse', at: refundAt };
 };
 
 /** Insert a fresh Payment. A one-time payment stores no reusable token (it is never
@@ -533,7 +438,7 @@ const applyOnce = (
     // A one-time payment never extends and never collapses into the user's recurring
     // payment — always a new record, with no per-user cap.
     if (!params.recurring) {
-      return yield* insertCredited(repo, params, anchors, null);
+      return yield* insertNew(repo)(params, anchors);
     }
     const existing = yield* repo.findActiveRecurringByExternalUser(
       params.externalUserId,
@@ -551,12 +456,7 @@ const applyOnce = (
       }
       // The promo is dropped here: a live contact paying a promo link stacks the paid
       // period only, never free time.
-      const stacked = yield* creditOnto(
-        repo,
-        row,
-        paidLength(params),
-        params.paidAt,
-      );
+      const stacked = creditAnchors(row, paidLength(params), params.paidAt);
       const terms = {
         amount: params.renewal?.amount ?? params.amount,
         ...tokenRule(params.source, params.recurringTokenRef, row),
@@ -568,10 +468,6 @@ const applyOnce = (
         ...stacked,
         metadata: params.metadata,
       });
-      yield* recordCredit(repo, params, row.id, {
-        endBefore: row.currentPeriodEnd,
-        endAfter: stacked.currentPeriodEnd,
-      });
       return prolongedResult(row, stacked, params.metadata, terms);
     }
     return yield* insertRecurring(repo, params, anchors);
@@ -580,24 +476,6 @@ const applyOnce = (
 /** A recurring charge with no live row to stack onto: a fresh row, resuming a lapsed
  * subscription's cadence when `lateCheckoutAnchor` says so. A card check bought no
  * period, so it never resumes. */
-/** A fresh row, recording the order that bought its end from `endBefore` (null: nothing
- * paid before it on this payment; a resumed lapse's end, so a refund with that end still
- * ahead restores it, as the CRM restores the contact's previous end). */
-const insertCredited = (
-  repo: PaymentRepo,
-  params: ApplyPaymentParams,
-  anchors: PeriodAnchors,
-  endBefore: Date | null,
-): Effect.Effect<ApplyPaymentResult, SqlError.SqlError> =>
-  insertNew(repo)(params, anchors).pipe(
-    Effect.tap((result) =>
-      recordCredit(repo, params, result.subscriptionId, {
-        endBefore,
-        endAfter: result.periodEnd,
-      }),
-    ),
-  );
-
 const insertRecurring = (
   repo: PaymentRepo,
   params: ApplyPaymentParams,
@@ -607,12 +485,7 @@ const insertRecurring = (
     ? insertNew(repo)(params, anchors)
     : lateCheckoutAnchor(repo, params).pipe(
         Effect.flatMap((resumeFrom) =>
-          insertCredited(
-            repo,
-            params,
-            periodAnchors(params, resumeFrom),
-            resumeFrom,
-          ),
+          insertNew(repo)(params, periodAnchors(params, resumeFrom)),
         ),
       );
 
@@ -627,8 +500,8 @@ export interface AdvancedPeriod extends AdvanceAnchor {
 /**
  * Credit `period` to a payment from its locked anchor (a renewal or an arrears card
  * change). Locks the row, skips unless `guard` accepts it, then advances by
- * `creditAnchors` (stacked, or from `at` once quarantine has begun or the period was
- * refunded), which also resets dunning and sets Active. Runs in the caller's
+ * `creditAnchors` (stacked, or from `at` once quarantine has begun), which also resets
+ * dunning and sets Active. Runs in the caller's
  * transaction when there is one (as a savepoint), else in its own. Returns what it
  * credited, or None when the row is gone or the guard refused. The first such credit of
  * a payment records `moneyRef` as its first money.
@@ -647,13 +520,8 @@ export const advanceLocked =
         if (Option.isNone(locked) || !guard(locked.value)) {
           return Option.none();
         }
-        const anchors = yield* creditOnto(repo, locked.value, period, at);
+        const anchors = creditAnchors(locked.value, period, at);
         yield* repo.advanceAfterSuccess(id, anchors);
-        yield* repo.recordExtension(id, {
-          orderRef: moneyRef,
-          endBefore: locked.value.currentPeriodEnd,
-          endAfter: anchors.currentPeriodEnd,
-        });
         // Every advance credits a period for money taken under `moneyRef`.
         yield* repo.markFirstMoney(id, moneyRef);
         return Option.some({

@@ -46,9 +46,8 @@ const unusedSubs: PaymentRepo = {
   recordRetry: () => Effect.die('unused'),
   markRenewalFailed: () => Effect.die('unused'),
   findByExternalUser: () => Effect.die('unused'),
-  recordExtension: () => Effect.void,
   resumeFacts: () =>
-    Effect.succeed({ refunded: false, unpaidCardCheck: false }),
+    Effect.succeed({ unpaidCardCheck: false }),
   findByContactName: () => Effect.die('unused'),
   listAll: () => Effect.die('unused'),
   requestCancel: () => Effect.die('unused'),

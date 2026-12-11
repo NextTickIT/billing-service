@@ -53,30 +53,19 @@ export interface AdvanceAnchor {
 }
 
 /**
+ * Whether a checkout may resume a lapsed payment's end (OPERATOR 2026-12-11).
+ * `unpaidCardCheck`: a card check created the payment and it never took money — its end
+ * was the date the payer was paid elsewhere until, not time billing sold.
+ */
+export interface ResumeFacts {
+  readonly unpaidCardCheck: boolean;
+}
+
+/**
  * Payment persistence (FR-003/004/005). Same `(sql) => (input)` shape as the
  * other repos; columns are the shared field names verbatim. `extend`/`advanceAfter
  * Success` reset the retry state (a good payment restores standing).
  */
-/**
- * Why a payment's end may not be resumed or stacked on (OPERATOR 2026-12-11). `refunded`:
- * a refund took back the money behind the time ending there (`periodRefunded`), so that
- * time never resumes. `unpaidCardCheck`: a card check created the payment and it never
- * took money — its end was the date the payer was paid elsewhere until, not time billing
- * sold.
- */
-export interface ResumeFacts {
-  readonly refunded: boolean;
-  readonly unpaidCardCheck: boolean;
-}
-
-/** An order's money moved a payment's end from `endBefore` (null: the order created the
- * row) to `endAfter` (`PaymentRepo.recordExtension`). */
-export interface ExtensionInput {
-  readonly orderRef: string;
-  readonly endBefore: Date | null;
-  readonly endAfter: Date;
-}
-
 export interface PaymentRepo {
   /** Run `effect` in one transaction; nested calls become savepoints. */
   readonly transaction: <A, E, R>(
@@ -173,16 +162,6 @@ export interface PaymentRepo {
   readonly resumeFacts: (
     id: string,
   ) => Effect.Effect<ResumeFacts, SqlError.SqlError>;
-  /**
-   * Record that `ext.orderRef`'s money bought the payment's current end (docs/35): a
-   * `payment_extensions` row chained to the extension current before it, made current,
-   * and the period no longer refunded. A second record of the same order is a no-op.
-   * Called in the crediting transaction, after the write that moved the end.
-   */
-  readonly recordExtension: (
-    id: string,
-    ext: ExtensionInput,
-  ) => Effect.Effect<void, SqlError.SqlError>;
   /** Payments whose cached contact name/username/email/phone matches the query
    * (case-insensitive substring) — the operator's search-by-name. */
   readonly findByContactName: (
@@ -439,15 +418,11 @@ const findByExternalUser =
 
 const resumeFacts = (sql: SqlClient.SqlClient) => (id: string) =>
   sql<ResumeFacts>`
-    SELECT "periodRefunded" AS refunded,
-      ("firstCharge" = 'card_check' AND "firstMoneyAt" IS NULL) AS "unpaidCardCheck"
+    SELECT ("firstCharge" = 'card_check' AND "firstMoneyAt" IS NULL)
+      AS "unpaidCardCheck"
     FROM payments
     WHERE id = ${id}
-  `.pipe(
-    Effect.map(
-      (rows) => rows[0] ?? { refunded: false, unpaidCardCheck: false },
-    ),
-  );
+  `.pipe(Effect.map((rows) => rows[0] ?? { unpaidCardCheck: false }));
 
 const findByContactName = (sql: SqlClient.SqlClient) => (query: string) => {
   const like = `%${query}%`;
@@ -664,25 +639,6 @@ const deferCharge =
       WHERE id = ${id} AND status = ${PaymentStatus.Active} AND "retryAttempt" = 0
     `.pipe(Effect.asVoid);
 
-// The previous extension is read in the INSERT's own snapshot, before the UPDATE
-// re-points the row; the casts type the parameters of an INSERT ... SELECT.
-const recordExtension =
-  (sql: SqlClient.SqlClient) => (id: string, ext: ExtensionInput) =>
-    sql`
-      WITH ext AS (
-        INSERT INTO payment_extensions
-          ("paymentId", "orderRef", "endBefore", "endAfter", "previousExtensionId")
-        SELECT id, ${ext.orderRef}::text, ${ext.endBefore}::timestamptz,
-               ${ext.endAfter}::timestamptz, "currentExtensionId"
-        FROM payments WHERE id = ${id}
-        ON CONFLICT ("paymentId", "orderRef") DO NOTHING
-        RETURNING id, "paymentId"
-      )
-      UPDATE payments p
-      SET "currentExtensionId" = ext.id, "periodRefunded" = false
-      FROM ext WHERE p.id = ext."paymentId"
-    `.pipe(Effect.asVoid);
-
 const markFirstMoney =
   (sql: SqlClient.SqlClient) => (id: string, ref: string) =>
     sql`
@@ -827,7 +783,6 @@ export const makePaymentRepo = (sql: SqlClient.SqlClient): PaymentRepo => ({
   findUpcomingForNotice: findUpcomingForNotice(sql),
   findById: findById(sql),
   resumeFacts: resumeFacts(sql),
-  recordExtension: recordExtension(sql),
   lockById: lockById(sql),
   findDue: findDue(sql),
   insert: insert(sql),

@@ -43,7 +43,6 @@ const repo = (found: Payment | null): PaymentRepo => ({
   recordRetry: die,
   markRenewalFailed: die,
   findByExternalUser: die,
-  recordExtension: () => Effect.void,
   resumeFacts: die,
   findByContactName: die,
   listAll: die,

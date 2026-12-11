@@ -130,9 +130,8 @@ const recordingRepo = (existing: Payment | null) => {
     lockById: found,
     findByExternalUser: () =>
       Effect.succeed(existing === null ? [] : [existing]),
-    recordExtension: () => Effect.void,
     resumeFacts: () =>
-      Effect.succeed({ refunded: false, unpaidCardCheck: false }),
+      Effect.succeed({ unpaidCardCheck: false }),
     insert: (input: CreatePayment) =>
       Effect.sync(() => {
         written.push(input);

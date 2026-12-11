@@ -91,7 +91,6 @@ const deadPayments: PaymentRepo = {
   recordRetry: () => Effect.die('unused'),
   markRenewalFailed: () => Effect.die('unused'),
   findByExternalUser: () => Effect.die('unused'),
-  recordExtension: () => Effect.void,
   resumeFacts: () => Effect.die('unused'),
   findByContactName: () => Effect.die('unused'),
   listAll: () => Effect.die('unused'),
