@@ -2032,7 +2032,48 @@ const currencyMismatch: EffectScenario = {
     }),
 };
 
+const CANCEL_END = new Date('2026-12-07T00:00:00Z');
+
+/** A past-due payment with a pending cancel, credited by the scheduler on `creditedAt`. */
+const advanceCancelled = (externalUserId: string, creditedAt: Date) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const subs = makePaymentRepo(sql);
+    const sub = yield* seedSub(subs, {
+      externalUserId,
+      end: CANCEL_END,
+      status: PaymentStatus.PastDue,
+      nextPaymentDate: creditedAt,
+      retryAttempt: 1,
+      firstFailureAt: CANCEL_END,
+    });
+    yield* subs.requestCancel(sub.id);
+    yield* schedulerAdvance(sql, subs, sub);
+    return yield* current(subs, sub.id);
+  });
+
+const renewalWithdrawsCancel: EffectScenario = {
+  // OPERATOR 2026-12-11: any payment before P + 14 d after a cancel counts from P and
+  // withdraws the cancel, a scheduled renewal as a checkout does.
+  name: 'renewal: a scheduled renewal credited before quarantine withdraws a pending cancel and counts from the old paid-until',
+  run: ({ config }) =>
+    withWorker(config, async (run) => {
+      const settled = await run(
+        advanceCancelled('sp:cancel-renew', new Date('2026-12-10T00:00:00Z')),
+      );
+
+      assert.equal(settled.cancelRequestedAt, null, 'the cancel is withdrawn');
+      assert.equal(settled.status, PaymentStatus.Active, 'active again');
+      assert.equal(
+        settled.currentPeriodEnd.toISOString(),
+        '2027-01-04T00:00:00.000Z',
+        'stacked on the old paid-until',
+      );
+    }),
+};
+
 export const renewalScenarios: readonly EffectScenario[] = [
+  renewalWithdrawsCancel,
   t15FailureInjection,
   t16BarrierSchedulerAdvance,
   t16BarrierRollback,

@@ -141,6 +141,11 @@ export interface PaymentRepo {
     id: string,
     input: ExtendPayment,
   ) => Effect.Effect<void, SqlError.SqlError>;
+  /**
+   * The write of a credited renewal or arrears charge: the anchors, Active, dunning reset,
+   * and a pending cancel withdrawn — money taken before quarantine un-cancels, as a paid
+   * prolongation does (OPERATOR 2026-12-11).
+   */
   readonly advanceAfterSuccess: (
     id: string,
     anchor: AdvanceAnchor,
@@ -387,7 +392,8 @@ const advanceAfterSuccess =
           "currentPeriodStart" = ${anchor.currentPeriodStart},
           "currentPeriodEnd" = ${anchor.currentPeriodEnd},
           "nextPaymentDate" = ${anchor.nextPaymentDate},
-          "firstFailureAt" = NULL, "retryAttempt" = 0, "updatedAt" = now()
+          "firstFailureAt" = NULL, "retryAttempt" = 0, "cancelRequestedAt" = NULL,
+          "updatedAt" = now()
       WHERE id = ${id}
     `.pipe(Effect.asVoid);
 

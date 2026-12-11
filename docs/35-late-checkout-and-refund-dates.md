@@ -28,7 +28,8 @@ a pending cancel still stacks at P. Promo days and cycles apply on top of the st
 ## A renewal or arrears card change (`advanceLocked`)
 
 The same rule: stacked on P before P + 14 d; counted from the charge at or after it
-(P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan).
+(P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan). Either way the credit withdraws
+a pending cancel, as a checkout does (`advanceAfterSuccess` clears `cancelRequestedAt`).
 
 ## Refunds
 
