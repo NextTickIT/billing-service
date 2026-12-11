@@ -30,6 +30,8 @@ describe('withSettlement', () => {
         nextPaymentDate: new Date('2026-03-04T00:00:00Z'),
         metadata: { planCode: 'half_year' },
         nextAmount: 45000,
+        paymentId: 'pay_2',
+        cancelled: false,
       }),
       { period: 'P4W', method: 1 },
     );
@@ -42,7 +44,26 @@ describe('withSettlement', () => {
       nextPaymentDate: new Date('2026-03-04T00:00:00Z'),
       metadata: { planCode: 'half_year' },
       nextAmount: 45000,
+      paymentId: 'pay_2',
     });
+  });
+
+  it('marks a credit that kept a pending cancel', () => {
+    const settled = withSettlement(
+      charge,
+      Option.some({
+        currentPeriodStart: new Date('2026-02-01T00:00:00Z'),
+        currentPeriodEnd: new Date('2026-03-01T00:00:00Z'),
+        nextPaymentDate: new Date('2026-03-01T00:00:00Z'),
+        metadata: null,
+        nextAmount: 45000,
+        paymentId: 'pay_1',
+        cancelled: true,
+      }),
+      { period: 'P4W', method: 1 },
+    );
+
+    expect(settled.settlement).toMatchObject({ cancelled: true });
   });
 
   it('leaves the charge without a snapshot when the advance credited nothing', () => {

@@ -61,6 +61,12 @@ export const Settlement = Schema.Struct({
   ),
   // Optional: a message queued before the field existed decodes without it.
   nextAmount: Schema.optional(Schema.NullOr(Schema.Int)),
+  // The payment the period was credited to, when the charge was not credited to the one
+  // it was charged on (the payer's newer live payment, `creditScheduledCharge`). Absent
+  // on a message queued before the field existed: the charged payment.
+  paymentId: Schema.optional(Schema.String),
+  // True when the credit kept a pending cancel (`payment_succeeded.cancelled`).
+  cancelled: Schema.optional(Schema.Boolean),
 });
 
 export type Settlement = Schema.Schema.Type<typeof Settlement>;
@@ -272,6 +278,8 @@ export interface SettledCharge {
   readonly charged?: ChargedTerms;
   /** See `Prolongation.creditsPeriod`. */
   readonly creditsPeriod: boolean;
+  /** See `Prolongation.cancelled`. */
+  readonly cancelled?: boolean;
 }
 
 /**
@@ -294,6 +302,9 @@ export interface Prolongation {
   /** The period and method this charge was taken at, when the source recorded them (a
    * scheduled charge's approval); the success reports them over the match's. */
   readonly charged?: ChargedTerms;
+  /** The credit kept a pending cancel: the payment lapses at `periodEnd` (a scheduled
+   * charge approved after the client cancelled or a refund closed the payment). */
+  readonly cancelled?: boolean;
 }
 
 /** The terms a scheduled charge was taken at, as its approval recorded them. */

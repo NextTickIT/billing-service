@@ -64,6 +64,7 @@ const succeededFields = {
   checkoutSessionId: opt(Text),
   cardCheckFirstCharge: opt(Schema.Boolean),
   creditsPeriod: opt(Schema.Boolean),
+  cancelled: opt(Schema.Boolean),
 };
 
 /** A subscription's payment names its period; a single purchase need not. */
@@ -106,6 +107,8 @@ const paymentSucceeded = (
     correlation_id: event.correlationId,
     next_amount_minor: p.nextAmount,
     card_check_first_charge: p.cardCheckFirstCharge,
+    // True when billing kept a pending cancel: the payment lapses at `period_end`.
+    cancelled: p.cancelled,
     metadata: p.metadata,
     source: p.source,
     cycles: p.cycles,

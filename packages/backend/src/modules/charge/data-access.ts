@@ -388,7 +388,8 @@ const lockRefundTarget =
                                'one_time_purchase_succeeded')
                 AND s.payload->>'periodEnd' IS NOT NULL
               ORDER BY s."createdAt" DESC, s.id DESC
-              LIMIT 1)) IS TRUE AS "legacyCurrent"
+              LIMIT 1)) IS TRUE AS "legacyCurrent",
+            p.status IN (${PaymentStatus.Active}, ${PaymentStatus.PastDue}) AS live
           FROM payments p
           LEFT JOIN payment_extensions x
             ON x."paymentId" = p.id AND x."orderRef" = ${orderRef}

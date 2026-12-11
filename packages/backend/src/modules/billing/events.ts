@@ -70,6 +70,8 @@ export const settlementOf = (
       nextPaymentDate: period.nextPaymentDate,
       metadata: period.metadata,
       nextAmount: period.nextAmount,
+      paymentId: period.paymentId,
+      ...(period.cancelled ? { cancelled: true } : {}),
     }),
   });
 

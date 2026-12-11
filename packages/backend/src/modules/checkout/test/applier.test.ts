@@ -316,6 +316,46 @@ it.effect(
 );
 
 it.effect(
+  "a settlement credited to the payer's newer payment with the cancel kept reports that payment, cancelled",
+  () =>
+    makeCheckoutApplier(
+      unusedSubs,
+      unusedCheckout,
+      legacyApproval,
+    )(
+      {
+        ...event,
+        settlement: {
+          period: 'P1M',
+          method: 0,
+          periodStart: new Date('2026-02-01T00:00:00Z'),
+          periodEnd: new Date('2026-03-01T00:00:00Z'),
+          nextPaymentDate: new Date('2026-03-01T00:00:00Z'),
+          metadata: null,
+          nextAmount: 30000,
+          paymentId: 'sub_newer',
+          cancelled: true,
+        },
+      },
+      {
+        matched: true,
+        kind: 'recurring',
+        subscriptionId: 'sub_x',
+        externalUserId: 'sp:1',
+        period: 'P1M',
+        method: 0,
+      },
+    ).pipe(
+      Effect.map((result) => {
+        expect(result).toMatchObject({
+          subscriptionId: 'sub_newer',
+          cancelled: true,
+        });
+      }),
+    ),
+);
+
+it.effect(
   'a settlement queued before it carried a next amount reports the amount as unknown',
   () =>
     makeCheckoutApplier(

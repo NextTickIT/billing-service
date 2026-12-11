@@ -22,6 +22,7 @@ const target = (overrides: Partial<RefundTarget>): RefundTarget => ({
   currentEnd: at('2027-01-17'),
   previousExtensionId: 'ext-a',
   legacyCurrent: false,
+  live: true,
   ...overrides,
 });
 
@@ -71,6 +72,21 @@ const cases: {
     expected: { kind: 'lapse', at: at('2026-12-16') },
   },
   {
+    role: 'the order that created the payment refunded after a deferral keeps the deferred days from the refund moment',
+    target: target({
+      endBefore: null,
+      previousExtensionId: null,
+      currentEnd: at('2027-01-20'),
+    }),
+    refundAt: at('2026-12-16'),
+    expected: {
+      kind: 'restore',
+      end: at('2026-12-19'),
+      currentExtensionId: null,
+      at: at('2026-12-16'),
+    },
+  },
+  {
     role: 'an end before it already passed lapses from the refund',
     target: target({}),
     refundAt: at('2026-12-22'),
@@ -102,7 +118,18 @@ const cases: {
       legacyCurrent: true,
     }),
     refundAt: at('2026-12-16'),
-    expected: { kind: 'legacy', at: at('2026-12-16') },
+    expected: { kind: 'legacy', at: at('2026-12-16'), live: true },
+  },
+  {
+    role: 'an order from before extensions that bought the end of a payment no longer renewing is marked as not live',
+    target: target({
+      currentExtensionId: null,
+      extensionId: null,
+      legacyCurrent: true,
+      live: false,
+    }),
+    refundAt: at('2026-12-16'),
+    expected: { kind: 'legacy', at: at('2026-12-16'), live: false },
   },
   {
     role: 'an order from before extensions that did not buy the current end changes nothing',

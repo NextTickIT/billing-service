@@ -428,6 +428,8 @@ it.effect(
         metadata: { planCode: 'half_year' },
         // The card stays on file, so the next renewal autocharges the row's price again.
         nextAmount: 30000,
+        // Credited to the payment it charged.
+        paymentId: 'sub-1',
       });
     }),
 );

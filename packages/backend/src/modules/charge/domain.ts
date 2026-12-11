@@ -138,6 +138,7 @@ const succeededPayload = (
   ...(prolongation.cardCheckFirstCharge === true
     ? { cardCheckFirstCharge: true as const }
     : {}),
+  ...(prolongation.cancelled === true ? { cancelled: true as const } : {}),
 });
 
 /** initial_payment_succeeded — a first checkout payment (match kind 'checkout'). */
@@ -730,7 +731,13 @@ const revertRefundedPeriod = (
                   Effect.annotateLogs('paymentId', original.paymentId),
                 ),
               ),
-              Effect.map(Option.some),
+              // A legacy refund of a payment that no longer renews reports nothing: the
+              // CRM keeps the contact's dates (no cleared paid-until, no fresh quarantine).
+              Effect.map((reverted) =>
+                revert.kind === 'legacy' && !revert.live
+                  ? Option.none()
+                  : Option.some(reverted),
+              ),
             );
       }),
     );

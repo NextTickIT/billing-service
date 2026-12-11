@@ -2093,26 +2093,36 @@ const cancellingMidCharge = (
     ),
 });
 
+/** What the scheduled renewal's success of `externalUserId` reports: the payment it is
+ * filed under, and its cancel flag (`none` when absent). */
+const successOf = (externalUserId: string) =>
+  `SELECT "aggregateId" || ' ' || coalesce(payload->>'cancelled', 'none') FROM domain_events WHERE name = 'recurring_payment_succeeded' AND "externalUserId" = '${externalUserId}'`;
+
+/** A due payment of `externalUserId` ending `CANCEL_END`, ticked on that date with
+ * `client`, the success settled; the payment as it stands after. */
+const tickedWith = (
+  externalUserId: string,
+  client: (sql: SqlClient.SqlClient, subId: string) => SchedulerDeps['client'],
+) =>
+  Effect.gen(function* () {
+    yield* registerHandlers;
+    const sql = yield* SqlClient.SqlClient;
+    const subs = makePaymentRepo(sql);
+    const sub = yield* seedSub(subs, { externalUserId, end: CANCEL_END });
+    yield* tick({ client: client(sql, sub.id) }).pipe(onDate(CANCEL_END));
+    yield* drain;
+    return yield* current(subs, sub.id);
+  });
+
 const tickKeepsCancelStampedMidCharge: EffectScenario = {
   // AGENT decision 2026-12-11 via the real tick: the row had no cancel when the charge
   // started (else no charge), so a cancel present at the credit arrived in flight; the
   // credit keeps it, whatever its stamp says against the tick's clock (here a day older).
   name: 'renewal: a scheduler tick whose charge sees the client cancel mid-flight credits the period and keeps the cancel',
-  run: ({ config }) =>
+  run: ({ config, query }) =>
     withWorker(config, async (run) => {
       const settled = await run(
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const subs = makePaymentRepo(sql);
-          const sub = yield* seedSub(subs, {
-            externalUserId: 'sp:cancel-tick',
-            end: CANCEL_END,
-          });
-          yield* tick({ client: cancellingMidCharge(sql, sub.id) }).pipe(
-            onDate(CANCEL_END),
-          );
-          return yield* current(subs, sub.id);
-        }),
+        tickedWith('sp:cancel-tick', cancellingMidCharge),
       );
 
       assert.equal(
@@ -2130,6 +2140,141 @@ const tickKeepsCancelStampedMidCharge: EffectScenario = {
         RESUMED_END,
         'the charged period is credited',
       );
+      assert.equal(
+        await trimmed(query, successOf('sp:cancel-tick')),
+        `${settled.id} true`,
+        'the success reports the kept cancel',
+      );
+    }),
+};
+
+/** A WFP client whose charge sees the payment refunded and lapsed at `MID_CHARGE_CANCEL`
+ * (the refund revert's own write), then approves. */
+const refundedMidCharge = (
+  sql: SqlClient.SqlClient,
+  subId: string,
+): SchedulerDeps['client'] => ({
+  charge: (input) =>
+    makeChargeRepo(sql)
+      .applyRefundRevert(subId, {
+        kind: 'lapse',
+        at: new Date(MID_CHARGE_CANCEL),
+      })
+      .pipe(Effect.orDie, Effect.andThen(approving.charge(input))),
+});
+
+const tickCreditsChargeApprovedAfterRefund: EffectScenario = {
+  // Track B r1 blocker, lead decision: charge started → refund lapses the row → the
+  // provider approves. The money was taken, so the period is credited (from the charge,
+  // the old time was refunded) and the refund's cancel kept.
+  name: 'renewal: a scheduler charge approved after a refund lapsed the payment credits the period and keeps the cancel',
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const settled = await run(
+        tickedWith('sp:refund-midcharge', refundedMidCharge),
+      );
+
+      assert.equal(
+        settled.status,
+        PaymentStatus.Active,
+        'credited, not lapsed',
+      );
+      assert.equal(
+        settled.currentPeriodEnd.toISOString(),
+        RESUMED_END,
+        'the charged period runs from the charge',
+      );
+      assert.equal(
+        settled.cancelRequestedAt?.toISOString(),
+        MID_CHARGE_CANCEL,
+        "the refund's cancel stays",
+      );
+      assert.equal(
+        await trimmed(query, successOf('sp:refund-midcharge')),
+        `${settled.id} true`,
+        'the success reports the kept cancel',
+      );
+    }),
+};
+
+/** The end of the payment the payer bought after the refund closed the charged one. */
+const NEWER_END = new Date('2027-01-10T00:00:00Z');
+/** `NEWER_END` plus the charged P4W: the newer payment extended by the charge. */
+const NEWER_EXTENDED = '2027-02-07';
+
+/** As `refundedMidCharge`, and the payer buys a fresh live payment ending `NEWER_END`
+ * before the provider approves. */
+const refundedAndRepaidMidCharge =
+  (externalUserId: string) =>
+  (sql: SqlClient.SqlClient, subId: string): SchedulerDeps['client'] => ({
+    charge: (input) =>
+      makeChargeRepo(sql)
+        .applyRefundRevert(subId, {
+          kind: 'lapse',
+          at: new Date(MID_CHARGE_CANCEL),
+        })
+        .pipe(
+          Effect.andThen(
+            seedSub(makePaymentRepo(sql), { externalUserId, end: NEWER_END }),
+          ),
+          Effect.orDie,
+          Effect.andThen(approving.charge(input)),
+        ),
+  });
+
+const tickCreditsNewerPaymentAfterRefund: EffectScenario = {
+  // Lead decision (Track B r1): never two active periods. The payer already holds a newer
+  // live payment when the charge on the refunded one approves: that payment is extended
+  // by the period, the refunded one stays closed, and the success is filed under it.
+  name: "renewal: a scheduler charge approved after a refund, with the payer's newer payment live, extends that payment",
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const contact = 'sp:refund-repaid';
+      const refunded = await run(
+        tickedWith(contact, refundedAndRepaidMidCharge(contact)),
+      );
+      const newer = await trimmed(
+        query,
+        `SELECT id FROM payments WHERE "externalUserId" = '${contact}' AND id <> '${refunded.id}'`,
+      );
+
+      assert.equal(
+        refunded.status,
+        PaymentStatus.Cancelled,
+        'the refunded payment stays closed',
+      );
+      assert.equal(
+        refunded.currentPeriodEnd.toISOString(),
+        MID_CHARGE_CANCEL,
+        'it ends at the refund',
+      );
+      await expectRows(query, [
+        [
+          `SELECT status || ' ' || to_char("currentPeriodEnd" AT TIME ZONE 'UTC', 'YYYY-MM-DD') || ' ' || ("cancelRequestedAt" IS NULL) FROM payments WHERE id = '${newer}'`,
+          `${String(PaymentStatus.Active)} ${NEWER_EXTENDED} true`,
+          'the newer payment is extended by the charged period, no cancel',
+        ],
+        [
+          `SELECT count(*) FROM payments WHERE "externalUserId" = '${contact}' AND status IN (0, 1)`,
+          '1',
+          'one active period',
+        ],
+        [
+          successOf(contact),
+          `${newer} none`,
+          'the success is filed under the newer payment',
+        ],
+        [
+          `SELECT string_agg("paymentId"::text, ',') FROM charge_fixations WHERE "externalUserId" = '${contact}'`,
+          newer,
+          'the charge is fixed to the newer payment, where a refund finds its extension',
+        ],
+        [
+          `SELECT x."orderRef" LIKE 'sub_${refunded.id}_%' FROM payments p JOIN payment_extensions x ON x.id = p."currentExtensionId" WHERE p.id = '${newer}'`,
+          't',
+          "the charge's order bought the newer payment's end",
+        ],
+      ]);
     }),
 };
 
@@ -2172,6 +2317,8 @@ const clientPaymentWithdrawsCancel: EffectScenario = {
 
 export const renewalScenarios: readonly EffectScenario[] = [
   tickKeepsCancelStampedMidCharge,
+  tickCreditsChargeApprovedAfterRefund,
+  tickCreditsNewerPaymentAfterRefund,
   clientPaymentWithdrawsCancel,
   t15FailureInjection,
   t16BarrierSchedulerAdvance,

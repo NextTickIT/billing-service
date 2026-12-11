@@ -15,9 +15,11 @@ status (the 0/1/3/5/7 retry ladder).
 
 Every order whose money moves a payment's end records one `payment_extensions` row: the
 order reference, the end before it (`endBefore`: NULL for the order that created the
-payment, except a fresh payment that resumed a lapsed one records that payment's end P;
-NULL too for an order credited onto time a refund had taken back, `periodRefunded`), the
-end after it, and the extension that was current before it. The payment
+payment, except a fresh payment whose period starts after paid time: one that resumed a
+lapsed payment records its period start, the later of that payment's end P and
+`startsAt`, and one that starts at a future `startsAt` records `startsAt`; NULL too for
+an order credited onto time a refund had taken back, `periodRefunded`), the end after
+it, and the extension that was current before it. The payment
 points at the one that bought its current end (`payments."currentExtensionId"`).
 Writers: a checkout that creates or stacks (`createOrExtend`), a renewal and an arrears
 card change (`advanceLocked`). A card check bought nothing and records nothing.
@@ -64,9 +66,23 @@ when `periodRefunded` (P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan).
 
 A payment the client made (an arrears card change) withdraws a pending cancel, as a
 checkout does. Our own scheduled charge keeps any cancel present when it credits
-(`advanceLocked(..., keepCancel = true)`), with no clock comparison: the scheduler only
-charges a row with no cancel, so a cancel there now came while the charge was in flight,
-and the client's last act was cancelling. They keep the period the charge paid for and lapse at its end.
+(`creditScheduledCharge`, `advanceLocked(..., keepCancel = true)`), with no clock
+comparison: the scheduler only charges a row with no cancel, so a cancel there now came
+while the charge was in flight, and the client's last act was cancelling. They keep the
+period the charge paid for and lapse at its end.
+
+The money is never taken without a period (lead decision, Track B r1). When a refund (or
+a cancel that lapsed) closed the row while our charge was at the provider, the approved
+charge still credits the period, from the charge (the old time was refunded), and the
+cancel stays: the payment is Active again until that end, then lapses. If by then the
+payer holds another live recurring payment (paid for after the close), that payment is
+extended by the period instead and the closed one stays closed, so there are never two
+active periods; the success is filed (and its charge fixed) under the payment it
+credited, so a refund of that charge takes back that extension.
+
+`payment_succeeded` reports `cancelled: true` (stored success: `cancelled`) when the
+credit kept a pending cancel; the key is absent otherwise. The CRM reads it as "paid
+through `period_end`, then lapses".
 
 ## Known, left as is
 
@@ -84,10 +100,11 @@ comparing dates:
 
 | The refunded order | The end before it | Result |
 |---|---|---|
-| bought the current end | after the refund moment (counting days deferred since the order) | the end and the next charge date go back to it, plus any days deferred since the order, its extension is current again, and the payment is cancelled from the refund moment (`cancelRequestedAt`), whether or not it was cancelled before |
-| bought the current end | none (it created the payment), or not after the refund moment | the payment is cancelled, ending (and never charged) at the refund moment; `periodRefunded` |
-| bought an earlier end (a newer order stacked on it, or a refund already lapsed the payment) | — | nothing changes (taking a slice out of the middle is not decided) |
-| is from before 0031 and bought the current end (its success is the payment's latest with a window) | — | the dates stay (what it bought is unknown); `periodRefunded`, and the payment is cancelled from the refund moment unless already cancelled |
+| bought the current end | after the refund moment, once the days deferred since the order are added (none: the refund moment plus those days) | the end and the next charge date go back to it, plus any days deferred since the order, its extension is current again, and the payment is cancelled from the refund moment (`cancelRequestedAt`), whether or not it was cancelled before |
+| bought the current end | not after the refund moment (with the deferred days) | the payment is cancelled, ending (and never charged) at the refund moment; `periodRefunded` |
+| bought an earlier end (a newer order stacked on it, or a refund already lapsed the payment) | — | nothing changes: only the extension that bought the current end rolls back |
+| is from before 0031 and bought the current end (its success is the payment's latest with a window), the payment still renews (Active/PastDue) | — | the dates stay (what it bought is unknown); `periodRefunded`, and the payment is cancelled from the refund moment unless already cancelled |
+| same, the payment no longer renews (it expired long ago) | — | `periodRefunded`; nothing is reported, so the CRM changes nothing |
 | is from before 0031 and did not | — | nothing changes |
 
 A refund means a cancel (OPERATOR 2026-12-11). After a restore, access lasts until the
@@ -98,10 +115,24 @@ row from the restored end once it lapsed. `nextPaymentDate` stays at the restore
 column is NOT NULL; the pending cancel, not the date, is what stops the charge).
 
 A refund takes back exactly the time its order bought. A deferral moves the end without
-a new extension, so its days stay: P 20 Dec, a renewal to 17 Jan, deferred +3 to 20 Jan,
-the renewal refunded on 25 Dec → 23 Dec, cancelled. When the order created the payment or
-was credited onto refunded time, nothing paid precedes it and the payment lapses at the
-refund, deferred days included.
+a new extension, so its days stay (OPERATOR rule 3): P 20 Dec, a renewal to 17 Jan,
+deferred +3 to 20 Jan, the renewal refunded on 16 Dec → 23 Dec, cancelled. Refunded on
+25 Dec instead, the restored 23 Dec is already over (restored end ≤ T), so the payment
+lapses at 25 Dec. When nothing paid precedes the order (it created the payment, or was
+credited onto refunded time), the deferred days run from the refund moment: a first
+payment 20 Nov to 20 Dec, deferred +3 to 23 Dec, refunded 25 Nov → 28 Nov, cancelled;
+with no deferred days it lapses at the refund.
+
+Only the latest extension rolls back, so the order of refunds matters and that is
+intended: A to 20 Dec, B stacked to 20 Jan; refunding A first changes nothing (B stacked
+on it), then refunding B restores A's 20 Dec. Refunding B first restores 20 Dec, then
+refunding A (current again) lapses or restores the end before A.
+
+A WFP-migration pay-now records the start of its period as the end before it, so its
+refund restores max(P, `startsAt`): old billing end 7 Dec, legacy paid-until 25 Dec,
+paid 17 Dec (period 25 Dec..25 Jan), refunded 18 Dec → 25 Dec, cancelled. With no
+billing payment to resume, the same pay-now records `startsAt` and its refund also
+restores 25 Dec.
 
 A payment credited onto a period a pre-0031 refund marked refunded counts from the
 payment and records no end before it, so its own refund lapses the payment: the refunded
@@ -113,10 +144,30 @@ A to 20 Dec; B stacked on 15 Dec to 20 Jan; a refund of A on 16 Dec changes noth
 refund of B on 17 Dec restores 20 Dec.
 
 The refund backfill (`charges:reprocess-refunded`) goes through the same path, so running
-it reverts the payments of refunds it attributes.
+it reverts the payments of refunds it attributes: it moves payment dates, cancels
+payments and sends back-dated `payment_refunded` events to the CRM. Never run it without
+OPERATOR. Dry run first, read-only, to see how many quarantined refunds it would pick up:
 
-A fresh payment that resumed a lapsed one records that payment's end P as the end before
-it, so a refund with P still ahead (a cancel with time left, withdrawn by paying) puts the
+```sql
+SELECT count(*) FROM charges
+WHERE status = 'refunded' AND "matchResult" = 'quarantined';
+```
+
+A refund lapse writes Cancelled directly and publishes no `renewal_failed` (the
+`payment_lapse` job is not involved). Nothing downstream needs one: the CRM takes the
+lapse from `payment_refunded` (`period_end` = the refund moment, `cancelled: true`); the
+renewal-failed email ("не удалось продлить подписку") would be wrong for a refund; and the
+CRM's other use of a lapse's `payment_failed` (retiring a card-check handover) is for a
+payment whose first charge never came, while a refunded payment took money. The CRM
+side confirms the last point in its own round. A restore leaves the payment Active
+with a pending cancel, so the scheduler lapses it at the restored end through
+`payment_lapse` and emits `renewal_failed` (`reason: cancelled`) as for any cancel. A lapse
+also moves the end of a payment that had already ended before the refund up to the
+refund moment (its `currentPeriodEnd` is T); the CRM reads that T, which is not after
+the refund, as "nothing paid remains".
+
+A fresh payment that resumed a lapsed one records its period start (that payment's end P,
+or a later `startsAt`) as the end before it, so a refund with P still ahead (a cancel with time left, withdrawn by paying) puts the
 fresh payment back at P, cancelled from the refund — the date the CRM restores for the
 contact.
 
@@ -139,8 +190,8 @@ it already carries:
 | `cancelled` | boolean | whether a cancel is pending after the revert; `true` for every revert, since a refund means a cancel |
 
 `period_end` and `cancelled` are absent when the refund moved nothing: an older order,
-one a newer payment stacked on, a repeated copy, or a refund stored before billing
-reported them. The CRM keeps the contact's dates as they are then. The stored domain
+one a newer payment stacked on, a repeated copy, a pre-0031 order's refund of a payment
+that no longer renews, or a refund stored before billing reported them. The CRM keeps the contact's dates as they are then. The stored domain
 event carries the same facts in camelCase (`periodEnd`, `cancelled`). The values come
 from the revert UPDATE's `RETURNING`, not from a second read.
 
@@ -174,6 +225,29 @@ WHERE p.recurring AND p.status IN (0, 1) AND p."cancelRequestedAt" IS NULL
           WHERE x.name = 'payment_refunded' AND x."aggregateId" = p.id::text);
 ```
 
+### Known gap (no code change)
+
+`legacyCurrent` misses a pre-0031 order that became current again after a post-0031
+refund: X (pre-0031) bought the end, Y (post-0031) stacked on it, Y is refunded and X's
+end is current again with no extension. A refund of X then changes nothing, because Y's
+success is the payment's latest one, not X's.
+
+## Deploy steps
+
+1. Migration 0031 creates `domain_events_aggregate_id` with a plain (non-concurrent)
+   `CREATE INDEX`, which blocks writes to `domain_events` (the outbox) while it builds.
+   Deploy billing in a quiet window (no checkout traffic, between scheduler ticks).
+2. Before the deploy, OPERATOR runs the pre-0031 count (the second query in "Pre-0031
+   refunds still live") on prod and keeps the number; after it, the first query must
+   return the same number.
+3. Order: billing first, then server, then the CRM. Billing's new keys (`period_end` and
+   `cancelled` on `payment_refunded`, `cancelled` on `payment_succeeded`) are optional on
+   the CRM wire, so an older CRM ignores them.
+4. The CRM's standard-readers setting must be ON, or the CRM does not read the new keys.
+5. On the CRM, rebuild PROJECTION 11 and FACTS 10 after its deploy.
+6. Do not run `charges:reprocess-refunded` as part of the deploy; it is OPERATOR's call
+   (see its dry run above).
+
 ## Proof on Postgres
 
 `src/modules/charge/test/refund.e2e.ts`, the `refund dates:` scenarios (`npm run test:e2e`,
@@ -182,7 +256,12 @@ Docker): the extension writes, the locked refund target, the revert UPDATEs and
 checkout, a refunded early renewal cancelled and lapsed uncharged at the restored end
 then resumed by a checkout, a refund of a payment that resumed a cancelled one, a refund
 copy after a newer payment, a repurchase after a whole refund, a pre-0031 order
-(cancelled, then a payment and its refund lapse it), a refund after a deferral, what
-`payment_refunded` reports (restored end or refund moment, and the cancel), and a
-renewal at P + 14 d. `test/e2e/card-check-charge.e2e.ts` proves the verify refund leaves
+(cancelled, then a payment and its refund lapse it), a refund after a deferral, a
+refunded first payment that keeps its deferred days, a refunded WFP-migration pay-now
+(resumed or not) going back to `startsAt`, a pre-0031 refund of an expired payment that
+reports nothing, what `payment_refunded` reports (restored end or refund moment, and the
+cancel), and a renewal at P + 14 d. `src/modules/charge/test/renewal.e2e.ts`: a
+scheduler charge approved after a mid-flight cancel or a refund credits the period and
+reports `cancelled`, and one approved after a refund while the payer holds a newer live
+payment extends that payment. `test/e2e/card-check-charge.e2e.ts` proves the verify refund leaves
 the card-checked payment untouched.

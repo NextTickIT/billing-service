@@ -25,6 +25,7 @@ import {
   oneTimePurchaseSucceeded,
   paymentRefunded,
   recurringPaymentFailed,
+  recurringPaymentSucceeded,
 } from '@/modules/charge/domain.js';
 import { cardCheckStalled } from '@/modules/checkout/card-check-stall.js';
 import {
@@ -182,6 +183,19 @@ const EMITTED: readonly (readonly [
       next_amount_minor: 5000,
       period_end: PERIOD_END.toISOString(),
       metadata: { planCode: 'monthly' },
+    },
+  ],
+  [
+    'a renewal credited with a pending cancel kept',
+    recurringPaymentSucceeded(approved, checkoutMatch, PAYMENT_ID, {
+      ...firstWindow,
+      cancelled: true,
+    }),
+    'payment_succeeded',
+    {
+      payment_kind: 'recurring',
+      cancelled: true,
+      period_end: PERIOD_END.toISOString(),
     },
   ],
   [

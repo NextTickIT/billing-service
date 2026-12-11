@@ -474,6 +474,9 @@ it.effect(
           metadata: null,
           // The row still holds its card token, so the next renewal autocharges its price.
           nextAmount: paidAhead.amount,
+          paymentId: 'sub_1',
+          // No cancel kept: a credit without `keepCancel` withdraws one.
+          cancelled: false,
         }),
       );
       expect(refused).toEqual(Option.none());

@@ -19,7 +19,7 @@ import {
   type ScheduledApproval,
 } from '@/modules/charge/contracts.js';
 import type { PaymentRepo } from '@/modules/payment/data-access.js';
-import { advanceLocked, isLive } from '@/modules/payment/domain.js';
+import { creditScheduledCharge, isLive } from '@/modules/payment/domain.js';
 import { planRetry } from '@/modules/payment/retry.js';
 import { PAYMENT_ORDER_PREFIX } from '@/modules/payment/matcher.js';
 import type { WayForPayClient } from '@/modules/wayforpay/client.js';
@@ -320,12 +320,12 @@ const recordApproved = (
       Effect.gen(function* () {
         // Our own auto-charge only starts on a row with no cancel, so any cancel here
         // arrived while it was in flight: it stays (the client's last act was cancelling).
-        const advanced = yield* advanceLocked(deps.subs, orderReference, true)(
-          sub.id,
-          sub.period,
-          now,
-          isLive,
-        );
+        // A row a refund or cancel closed meanwhile is still credited (never money without
+        // a period), or the payer's newer live payment is (`creditScheduledCharge`).
+        const advanced = yield* creditScheduledCharge(
+          deps.subs,
+          orderReference,
+        )(sub, now);
         const settlement = settlementOf(advanced, sub);
         yield* deps.ingest(
           withSettlement(

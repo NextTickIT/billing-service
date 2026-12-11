@@ -917,7 +917,8 @@ const settledReport = (
   subscriptionId: string,
   settled: Settlement,
 ): SettledCharge => ({
-  subscriptionId,
+  // The payment the approval credited, which may be the payer's newer one.
+  subscriptionId: settled.paymentId ?? subscriptionId,
   created: false,
   prolonged: false,
   periodStart: settled.periodStart,
@@ -930,6 +931,7 @@ const settledReport = (
   // relabel this charge.
   charged: { period: settled.period, method: settled.method },
   creditsPeriod: true,
+  ...(settled.cancelled === true ? { cancelled: true } : {}),
 });
 
 /** The row as it stands: the report of a scheduled charge whose approval recorded no

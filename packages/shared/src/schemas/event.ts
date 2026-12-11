@@ -129,6 +129,11 @@ const succeededPayload = {
   // `nextPaymentDate` do (an operator bind is true with both null). Optional: an event
   // stored before the field existed lacks it, and a consumer reads its absence as unknown.
   creditsPeriod: Schema.optional(Schema.Boolean),
+  // Present (true) only when billing credited this charge and kept a pending cancel: our
+  // scheduled charge was at the provider when the client cancelled or a refund closed the
+  // payment. The period is paid, then the payment lapses at `periodEnd` (docs/35).
+  // Absent on every other success.
+  cancelled: Schema.optional(Schema.Literal(true)),
 };
 
 export const InitialPaymentSucceededEvent = Schema.Struct({

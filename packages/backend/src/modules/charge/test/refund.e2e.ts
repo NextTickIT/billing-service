@@ -45,7 +45,11 @@ import { lapseEnqueuer } from '@/worker-boot.js';
 
 const BUYER = '64b7f0c2a1d3e4f5a6b7c8d9';
 
-const seedSession = (id: string, externalUserId: string) =>
+const seedSession = (
+  id: string,
+  externalUserId: string,
+  startsAt: Date | null = null,
+) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* makeCheckoutRepo(sql).insert({
@@ -63,7 +67,7 @@ const seedSession = (id: string, externalUserId: string) =>
       renewal: null,
       origin: null,
       renewalOf: null,
-      startsAt: null,
+      startsAt,
       payableUntil: null,
       lockMethod: false,
       options: null,
@@ -266,10 +270,15 @@ const pollRefund = (orderReference: string, createdDate = '1788600000') =>
 const epoch = (isoDay: string) =>
   String(Date.parse(`${isoDay}T00:00:00Z`) / 1000);
 
-/** A checkout of the buyer paid on `isoDay` (P1M, its own session). */
-const paidOn = (orderReference: string, isoDay: string) =>
+/** A checkout of the buyer paid on `isoDay` (P1M, its own session), its period starting
+ * no earlier than `startsAt` (the legacy paid-until a WFP migration link carries). */
+const paidOn = (
+  orderReference: string,
+  isoDay: string,
+  startsAt: Date | null = null,
+) =>
   Effect.gen(function* () {
-    yield* seedSession(orderReference, BUYER);
+    yield* seedSession(orderReference, BUYER, startsAt);
     yield* ingestAll([
       normalizeCallback({
         orderReference,
@@ -603,6 +612,123 @@ const refundDateScenarios: readonly EffectScenario[] = [
             REFUND_REPORTED('chk_b'),
             '2026-12-23 true',
             'the refund reports the restored end and the cancel',
+          ],
+        ]);
+      }),
+  },
+  {
+    // Rule 3 (lead decision, Track B r1): deferred days survive a refund even when nothing
+    // paid preceded the order. The first payment (to 20 Dec) gets +3 days, then is
+    // refunded on 25 Nov: the 3 days run from the refund, to 28 Nov, cancelled.
+    name: 'refund dates: a refunded first payment keeps the deferred days from the refund moment, cancelled',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await query(
+          `UPDATE payments SET "currentPeriodEnd" = "currentPeriodEnd" + interval '3 days', "nextPaymentDate" = "currentPeriodEnd" + interval '3 days' WHERE "externalUserId" = '${BUYER}'`,
+        );
+
+        await run(refundedOn('chk_a', '2026-11-25'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2026-11-28 next 2026-11-28`,
+            'the refund moment plus the 3 deferred days, access until then',
+          ],
+          [BUYER_CANCELS, '2026-11-25', 'cancelled from the refund'],
+          [
+            REFUND_REPORTED('chk_a'),
+            '2026-11-28 true',
+            'the refund reports that end and the cancel',
+          ],
+        ]);
+      }),
+  },
+  {
+    // M2 (lead decision, Track B r1): a WFP-migration pay-now resumed the old billing row
+    // (P = 7 Dec) and started at the later legacy paid-until (25 Dec). Its refund restores
+    // max(P, startsAt) = 25 Dec, cancelled: the legacy time was paid, never cut.
+    name: 'refund dates: a refunded migration pay-now that resumed an old end goes back to the later legacy paid-until',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-07'));
+        await query(SET_STATUS(RENEWAL_FAILED));
+        await run(
+          paidOn('chk_b', '2026-12-17', new Date('2026-12-25T00:00:00Z')),
+        );
+
+        await run(refundedOn('chk_b', '2026-12-18'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${String(RENEWAL_FAILED)} 2026-11-07..2026-12-07 next 2026-12-07 | ${ACTIVE} 2026-12-25..2026-12-25 next 2026-12-25`,
+            'the fresh row is back at the legacy paid-until, not the old 7 Dec',
+          ],
+          [
+            REFUND_REPORTED('chk_b'),
+            '2026-12-25 true',
+            'the refund reports the legacy paid-until and the cancel',
+          ],
+        ]);
+      }),
+  },
+  {
+    // The same with no billing row to resume: the period started at the future legacy
+    // paid-until, so its refund restores that date.
+    name: 'refund dates: a refunded migration pay-now with no earlier payment goes back to the legacy paid-until',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(
+          paidOn('chk_a', '2026-12-17', new Date('2026-12-25T00:00:00Z')),
+        );
+
+        await run(refundedOn('chk_a', '2026-12-18'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-12-25..2026-12-25 next 2026-12-25`,
+            'back at the legacy paid-until',
+          ],
+          [
+            REFUND_REPORTED('chk_a'),
+            '2026-12-25 true',
+            'the refund reports the legacy paid-until and the cancel',
+          ],
+        ]);
+      }),
+  },
+  {
+    // Lead decision 4 (Track B r1): a pre-0031 order's refund of a payment that long
+    // expired reports no end and no cancel, so the CRM changes nothing. The period is
+    // still marked refunded, as for a live one.
+    name: 'refund dates: a refund of an order from before extensions on an expired payment reports nothing',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-09-20'));
+        await query(
+          `UPDATE payments SET "currentExtensionId" = NULL; DELETE FROM payment_extensions`,
+        );
+        await query(SET_STATUS(RENEWAL_FAILED));
+
+        await run(refundedOn('chk_a', '2026-11-25'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${String(RENEWAL_FAILED)} 2026-09-20..2026-10-20 next 2026-10-20 refunded`,
+            'the dates stay; the period is marked refunded',
+          ],
+          [
+            REFUND_REPORTED('chk_a'),
+            'none none',
+            'no end and no cancel reported',
           ],
         ]);
       }),

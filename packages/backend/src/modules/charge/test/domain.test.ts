@@ -1982,6 +1982,7 @@ const refundTarget = (over: Partial<RefundTarget> = {}): RefundTarget => ({
   currentEnd: day('2026-10-04'),
   previousExtensionId: 'ext-1',
   legacyCurrent: false,
+  live: true,
   ...over,
 });
 
@@ -2116,6 +2117,14 @@ const reportedRevertCases = [
     period: paymentPeriod({ currentEnd: day('2026-10-07') }),
     expectedPeriodEnd: '2026-09-23T00:00:00.000Z',
   },
+  {
+    role: 'the order that created the payment, after a deferral: the deferred days from the refund moment',
+    period: paymentPeriod({
+      target: refundTarget({ endBefore: null }),
+      currentEnd: day('2026-10-07'),
+    }),
+    expectedPeriodEnd: '2026-09-09T12:00:00.000Z',
+  },
 ];
 
 describe('payment_refunded reports the payment as the refund left it', () => {
@@ -2139,28 +2148,39 @@ describe('payment_refunded reports the payment as the refund left it', () => {
       }),
   );
 
-  it.effect(
-    'a refund that took nothing back reports no period end and no cancel',
-    () =>
-      Effect.gen(function* () {
-        const fake = makeFakeRepo();
-        fake.paymentPeriods.set(
-          'pay_1',
-          paymentPeriod({
-            target: refundTarget({ currentExtensionId: 'ext-3' }),
-          }),
-        );
-        const { pub, deps } = refundDeps(fake);
-        yield* settleOriginal(fake, buyerPaid);
-
-        yield* handleChargeEvent(deps)(
-          encoded(refundCharge('w4pcb:ref-1|Refunded')),
-        );
-
-        const payload = refundsOf(pub.events)[0]?.payload;
-        expect(payload).not.toHaveProperty('periodEnd');
-        expect(payload).not.toHaveProperty('cancelled');
+  it.effect.each([
+    {
+      role: 'a refund that took nothing back',
+      period: paymentPeriod({
+        target: refundTarget({ currentExtensionId: 'ext-3' }),
       }),
+    },
+    {
+      role: 'a refund of an order from before extensions on a payment no longer renewing',
+      period: paymentPeriod({
+        orderRef: 'ref-other',
+        target: refundTarget({
+          currentExtensionId: null,
+          legacyCurrent: true,
+          live: false,
+        }),
+      }),
+    },
+  ])('$role reports no period end and no cancel', ({ period }) =>
+    Effect.gen(function* () {
+      const fake = makeFakeRepo();
+      fake.paymentPeriods.set('pay_1', period);
+      const { pub, deps } = refundDeps(fake);
+      yield* settleOriginal(fake, buyerPaid);
+
+      yield* handleChargeEvent(deps)(
+        encoded(refundCharge('w4pcb:ref-1|Refunded')),
+      );
+
+      const payload = refundsOf(pub.events)[0]?.payload;
+      expect(payload).not.toHaveProperty('periodEnd');
+      expect(payload).not.toHaveProperty('cancelled');
+    }),
   );
 });
 
@@ -2759,6 +2779,58 @@ it.effect(
         'recurring_payment_succeeded',
       ]);
       expect(successPayload(h.events)).toMatchObject({ creditsPeriod: true });
+    }),
+);
+
+/** A scheduled renewal's own copy, with what the scheduler credited (`over` on top). */
+const scheduledCopy = (key: string, over: Record<string, unknown> = {}) => ({
+  ...encodedPayload(key),
+  settlement: {
+    period: 'P1M',
+    method: 0,
+    periodStart: CREDITED_START.toISOString(),
+    periodEnd: CREDITED_END.toISOString(),
+    nextPaymentDate: CREDITED_END.toISOString(),
+    metadata: null,
+    nextAmount: 30000,
+    ...over,
+  },
+});
+
+it.effect(
+  'a scheduled renewal credited with a pending cancel kept reports it cancelled',
+  () =>
+    Effect.gen(function* () {
+      const h = harness(scheduledRenewal, settlingRepos(owingRow));
+
+      yield* h.run(scheduledCopy('ckept', { cancelled: true }));
+
+      expect(successPayload(h.events)).toMatchObject({ cancelled: true });
+    }),
+);
+
+it.effect('a scheduled renewal credited with no cancel reports no cancel', () =>
+  Effect.gen(function* () {
+    const h = harness(scheduledRenewal, settlingRepos(owingRow));
+
+    yield* h.run(scheduledCopy('cnone'));
+
+    expect(successPayload(h.events)).not.toHaveProperty('cancelled');
+  }),
+);
+
+it.effect(
+  "a scheduled renewal credited to the payer's newer payment is reported and fixed on that payment",
+  () =>
+    Effect.gen(function* () {
+      const h = harness(scheduledRenewal, settlingRepos(owingRow));
+
+      yield* h.run(scheduledCopy('cnewer', { paymentId: 'pay_newer' }));
+
+      expect(
+        h.events.find((e) => e.name === 'recurring_payment_succeeded')
+          ?.aggregateId,
+      ).toBe('pay_newer');
     }),
 );
 
