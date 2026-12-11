@@ -146,6 +146,14 @@ export interface PaymentRepo {
   readonly findByExternalUser: (
     externalUserId: string,
   ) => Effect.Effect<readonly Payment[], SqlError.SqlError>;
+  /**
+   * Whether the money of the period ending at the payment's `currentPeriodEnd` went back:
+   * a `payment_refunded` on it whose reversed success reported that end. A lapsed
+   * subscription whose last period was refunded never resumes from it.
+   */
+  readonly isCurrentPeriodRefunded: (
+    id: string,
+  ) => Effect.Effect<boolean, SqlError.SqlError>;
   /** Payments whose cached contact name/username/email/phone matches the query
    * (case-insensitive substring) — the operator's search-by-name. */
   readonly findByContactName: (
@@ -399,6 +407,19 @@ const findByExternalUser =
       WHERE "externalUserId" = ${externalUserId}
       ORDER BY "createdAt" DESC
     `;
+
+const isCurrentPeriodRefunded = (sql: SqlClient.SqlClient) => (id: string) =>
+  sql<{ readonly refunded: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+      FROM payments p
+      JOIN domain_events r
+        ON r.name = 'payment_refunded' AND r."aggregateId" = p.id::text
+      JOIN domain_events s ON s.id = r.payload->>'originalEventId'
+      WHERE p.id::text = ${id}
+        AND (s.payload->>'periodEnd')::timestamptz = p."currentPeriodEnd"
+    ) AS refunded
+  `.pipe(Effect.map((rows) => rows[0]?.refunded === true));
 
 const findByContactName = (sql: SqlClient.SqlClient) => (query: string) => {
   const like = `%${query}%`;
@@ -758,6 +779,7 @@ export const makePaymentRepo = (sql: SqlClient.SqlClient): PaymentRepo => ({
   findActiveRecurringByExternalUser: findActiveRecurringByExternalUser(sql),
   findUpcomingForNotice: findUpcomingForNotice(sql),
   findById: findById(sql),
+  isCurrentPeriodRefunded: isCurrentPeriodRefunded(sql),
   lockById: lockById(sql),
   findDue: findDue(sql),
   insert: insert(sql),

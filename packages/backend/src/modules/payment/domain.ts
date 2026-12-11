@@ -179,25 +179,49 @@ const LATE_CHECKOUT_WINDOW_MS =
   (RENEWAL_GRACE_DAYS + RENEWAL_PAST_DUE_DAYS) * 24 * 60 * 60 * 1000;
 
 /**
- * Where a new recurring checkout resumes the payer's lapsed subscription (OPERATOR
- * 2026-12-11): the old paid-through end while the payment lands before it plus grace and
- * past due, so a late payer keeps the cadence the CRM counts (paid 17 Dec on a 7 Dec end
- * → next charge 4 Jan, not 14 Jan). Only the newest recurring payment decides, and only
- * when its renewal failed unpaid: an explicit cancel, or none at all, counts from the
- * payment (null).
+ * The payment a new recurring checkout may resume (OPERATOR 2026-12-11): the payer's
+ * newest recurring one, when it is over — its renewal failed unpaid, or it was cancelled
+ * (paying again counts as withdrawing the cancel) — and the payment lands before its end
+ * plus grace and past due. Undefined otherwise: quarantine, or nothing to resume.
  */
-export const lateCheckoutAnchor = (
+export const resumableLapse = (
   payments: readonly Payment[],
   paidAt: Date,
-): Date | null => {
+): Payment | undefined => {
   const previous = payments.find((p) => p.recurring);
-  return previous?.status === PaymentStatus.RenewalFailed &&
-    previous.cancelRequestedAt === null &&
+  return previous !== undefined &&
+    (previous.status === PaymentStatus.RenewalFailed ||
+      previous.status === PaymentStatus.Cancelled) &&
     paidAt.getTime() <
       previous.currentPeriodEnd.getTime() + LATE_CHECKOUT_WINDOW_MS
-    ? previous.currentPeriodEnd
-    : null;
+    ? previous
+    : undefined;
 };
+
+/**
+ * Where a new recurring checkout starts: the resumable lapse's old end, so a late payer
+ * keeps the cadence the CRM counts (paid 17 Dec on a 7 Dec end → next charge 4 Jan, not
+ * 14 Jan); null (from the payment) when there is none, or when the period that ended
+ * there was refunded — refunded time never resumes.
+ */
+const lateCheckoutAnchor = (
+  repo: PaymentRepo,
+  params: ApplyPaymentParams,
+): Effect.Effect<Date | null, SqlError.SqlError> =>
+  repo.findByExternalUser(params.externalUserId).pipe(
+    Effect.map((history) => resumableLapse(history, params.paidAt)),
+    Effect.flatMap((lapse) =>
+      lapse === undefined
+        ? Effect.succeed(null)
+        : repo
+            .isCurrentPeriodRefunded(lapse.id)
+            .pipe(
+              Effect.map((refunded) =>
+                refunded ? null : lapse.currentPeriodEnd,
+              ),
+            ),
+    ),
+  );
 
 /** Insert a fresh Payment. A one-time payment stores no reusable token (it is never
  * charged again) and is `recurring: false`, so the scheduler — which only selects
@@ -435,16 +459,11 @@ const insertRecurring = (
 ): Effect.Effect<ApplyPaymentResult, SqlError.SqlError> =>
   params.firstCharge === 'card_check'
     ? insertNew(repo)(params, anchors)
-    : repo
-        .findByExternalUser(params.externalUserId)
-        .pipe(
-          Effect.flatMap((history) =>
-            insertNew(repo)(
-              params,
-              periodAnchors(params, lateCheckoutAnchor(history, params.paidAt)),
-            ),
-          ),
-        );
+    : lateCheckoutAnchor(repo, params).pipe(
+        Effect.flatMap((resumeFrom) =>
+          insertNew(repo)(params, periodAnchors(params, resumeFrom)),
+        ),
+      );
 
 /** What an advance credited: the anchors it wrote, plus the declaration the row carries
  * and what its next renewal autocharges (an advance rewrites neither), so a succeeded

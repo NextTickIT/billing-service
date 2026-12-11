@@ -12,9 +12,10 @@ import { createOrExtend } from '@/modules/payment/domain.js';
 /*
  * A new checkout from someone whose subscription ran out unpaid (OPERATOR 2026-12-11).
  * P = the previous paid-until, 2026-12-07T00:00Z. Grace is 7 days and past due 7 more, so
- * a checkout paid before P + 14 days (2026-12-21T00:00Z) extends from P with no drift;
- * at or after it (quarantine), after an explicit cancel, or with no earlier subscription,
- * the period counts from the payment moment.
+ * a checkout paid before P + 14 days (2026-12-21T00:00Z) extends from P with no drift,
+ * after an explicit cancel too (the cancel counts as withdrawn). At or after it
+ * (quarantine), when the period that ended at P was refunded, or with no earlier
+ * subscription, the period counts from the payment moment.
  */
 
 const at = (iso: string) => new Date(iso);
@@ -53,12 +54,18 @@ const makeCheckout = (paidAt: string) => ({
   paidAt: at(paidAt),
 });
 
-/** No live payment; `history` is what the user holds, newest first. */
-const repoWith = (history: readonly Payment[]) => {
+/** No live payment; `history` is what the user holds, newest first; `refunded` names the
+ * payments whose current period's money went back. */
+const repoWith = (
+  history: readonly Payment[],
+  refunded: readonly string[] = [],
+) => {
   const inserted: CreatePayment[] = [];
   const repo = {
     findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
     findByExternalUser: () => Effect.succeed(history),
+    isCurrentPeriodRefunded: (id: string) =>
+      Effect.succeed(refunded.includes(id)),
     insert: (input: CreatePayment) =>
       Effect.sync(() => {
         inserted.push(input);
@@ -69,7 +76,21 @@ const repoWith = (history: readonly Payment[]) => {
   return { repo, inserted };
 };
 
-const lapseCases = [
+const cancelled = (overrides: Partial<Payment> = {}) =>
+  makePayment({
+    status: PaymentStatus.Cancelled,
+    cancelRequestedAt: at('2026-12-01T00:00:00.000Z'),
+    ...overrides,
+  });
+
+const lapseCases: {
+  role: string;
+  history: Payment[];
+  refunded?: string[];
+  paidAt: string;
+  expectedStart: string;
+  expectedEnd: string;
+}[] = [
   {
     role: 'in grace extends from the old paid-until',
     history: [makePayment()],
@@ -106,30 +127,58 @@ const lapseCases = [
     expectedEnd: '2027-03-01T00:00:00.000Z',
   },
   {
-    role: 'after an explicit cancel counts from the payment',
-    history: [
-      makePayment({
-        status: PaymentStatus.Cancelled,
-        cancelRequestedAt: at('2026-12-01T00:00:00.000Z'),
-      }),
-    ],
-    paidAt: '2026-12-10T12:00:00.000Z',
-    expectedStart: '2026-12-10T12:00:00.000Z',
-    expectedEnd: '2027-01-07T12:00:00.000Z',
+    role: 'after an explicit cancel extends from the old paid-until, as if withdrawn',
+    history: [cancelled()],
+    paidAt: '2026-12-17T09:00:00.000Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
   },
   {
-    role: 'after a failed renewal that also carries a cancel request counts from the payment',
+    role: 'after an explicit cancel, just before quarantine, extends from the old paid-until',
+    history: [cancelled()],
+    paidAt: '2026-12-20T23:59:59.999Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
+  },
+  {
+    role: 'after an explicit cancel, exactly when quarantine starts, counts from the payment',
+    history: [cancelled()],
+    paidAt: '2026-12-21T00:00:00.000Z',
+    expectedStart: '2026-12-21T00:00:00.000Z',
+    expectedEnd: '2027-01-18T00:00:00.000Z',
+  },
+  {
+    role: 'after a failed renewal that also carries a cancel request extends from the old paid-until',
     history: [
       makePayment({ cancelRequestedAt: at('2026-12-09T00:00:00.000Z') }),
     ],
     paidAt: '2026-12-10T12:00:00.000Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
+  },
+  {
+    role: 'whose last period was refunded counts from the payment',
+    history: [makePayment()],
+    refunded: ['sub_old'],
+    paidAt: '2026-12-10T12:00:00.000Z',
     expectedStart: '2026-12-10T12:00:00.000Z',
     expectedEnd: '2027-01-07T12:00:00.000Z',
   },
   {
-    role: 'whose newest subscription was cancelled ignores an older failed one',
+    role: 'whose cancelled last period was refunded counts from the payment',
+    history: [cancelled()],
+    refunded: ['sub_old'],
+    paidAt: '2026-12-10T12:00:00.000Z',
+    expectedStart: '2026-12-10T12:00:00.000Z',
+    expectedEnd: '2027-01-07T12:00:00.000Z',
+  },
+  {
+    role: 'whose newest subscription ended long ago ignores an older one ending at P',
     history: [
-      makePayment({ id: 'sub_newer', status: PaymentStatus.Cancelled }),
+      cancelled({
+        id: 'sub_newer',
+        currentPeriodEnd: at('2026-11-01T00:00:00.000Z'),
+      }),
       makePayment(),
     ],
     paidAt: '2026-12-10T12:00:00.000Z',
@@ -162,8 +211,8 @@ const lapseCases = [
 describe('a checkout after an unpaid lapse', () => {
   it.each(lapseCases)(
     '$role',
-    ({ history, paidAt, expectedStart, expectedEnd }) => {
-      const { repo, inserted } = repoWith(history);
+    ({ history, refunded, paidAt, expectedStart, expectedEnd }) => {
+      const { repo, inserted } = repoWith(history, refunded);
 
       const result = Effect.runSync(createOrExtend(repo)(makeCheckout(paidAt)));
 

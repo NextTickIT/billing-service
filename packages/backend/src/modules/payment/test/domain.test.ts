@@ -79,6 +79,7 @@ const makeFakeRepo = (existing: Payment | null) => {
     markRenewalFailed: () => Effect.die('unused'),
     findByExternalUser: () =>
       Effect.succeed(existing === null ? [] : [existing]),
+    isCurrentPeriodRefunded: () => Effect.succeed(false),
     findByContactName: () => Effect.die('unused'),
     listAll: () => Effect.die('unused'),
     requestCancel: () => Effect.die('unused'),

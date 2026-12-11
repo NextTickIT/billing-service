@@ -385,6 +385,7 @@ const recordingRepo = () => {
     recordRetry: die,
     markRenewalFailed: die,
     findByExternalUser: die,
+    isCurrentPeriodRefunded: die,
     findByContactName: die,
     listAll: die,
     requestCancel: die,
