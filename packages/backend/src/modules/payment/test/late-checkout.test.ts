@@ -454,6 +454,49 @@ describe('the order behind each end is recorded', () => {
   });
 });
 
+describe('a fresh payment records the end before its order', () => {
+  it("a checkout that resumes a lapsed payment records that payment's end as the end before it", () => {
+    const { repo, extensions } = repoWith([cancelled()]);
+
+    Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-17T09:00:00.000Z'),
+        moneyRef: 'ord_resume',
+      }),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_new',
+        orderRef: 'ord_resume',
+        endBefore: previousEnd,
+        endAfter: at('2027-01-04T00:00:00.000Z'),
+      },
+    ]);
+  });
+
+  it('a one-time checkout records its order with no end before it', () => {
+    const { repo, extensions } = repoWith([makePayment()]);
+
+    Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-17T09:00:00.000Z'),
+        recurring: false,
+        moneyRef: 'ord_once',
+      }),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_new',
+        orderRef: 'ord_once',
+        endBefore: null,
+        endAfter: at('2027-01-14T09:00:00.000Z'),
+      },
+    ]);
+  });
+});
+
 const advanceCases: {
   role: string;
   facts?: Record<string, ResumeFacts>;

@@ -344,6 +344,37 @@ const CANCELLED = '3';
 
 const refundDateScenarios: readonly EffectScenario[] = [
   {
+    // A payer cancelled with time left (the row is Cancelled, its end 20 Dec still ahead),
+    // paid again on 2 Dec — a fresh row resuming from 20 Dec — and was refunded on 3 Dec.
+    // The fresh row goes back to 20 Dec, cancelled from the refund, as the CRM restores
+    // the contact's previous end.
+    name: 'refund dates: a refunded payment that resumed a cancelled one goes back to that end, cancelled',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await query(
+          `UPDATE payments SET status = ${CANCELLED}, "cancelRequestedAt" = '2026-12-01T00:00:00Z' WHERE "externalUserId" = '${BUYER}'`,
+        );
+        await run(paidOn('chk_b', '2026-12-02'));
+
+        await run(refundedOn('chk_b', '2026-12-03'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-20..2026-12-20 next 2026-12-20 | ${ACTIVE} 2026-12-20..2026-12-20 next 2026-12-20`,
+            'the fresh row is back at the resumed end',
+          ],
+          [
+            BUYER_CANCELS,
+            '2026-12-01 | 2026-12-03',
+            'and cancelled from the refund',
+          ],
+        ]);
+      }),
+  },
+  {
     // A refund means a cancel (OPERATOR 2026-12-11): an early renewal refunded with days
     // left keeps access to the restored end, is never charged there, lapses instead, and
     // a checkout before that end + 14 d resumes from it.

@@ -14,8 +14,9 @@ status (the 0/1/3/5/7 retry ladder).
 ## Which order bought the end (`payment_extensions`, migration 0031)
 
 Every order whose money moves a payment's end records one `payment_extensions` row: the
-order reference, the end before it (`endBefore`, NULL for the order that created the
-payment), the end after it, and the extension that was current before it. The payment
+order reference, the end before it (`endBefore`: NULL for the order that created the
+payment, except a fresh payment that resumed a lapsed one records that payment's end P),
+the end after it, and the extension that was current before it. The payment
 points at the one that bought its current end (`payments."currentExtensionId"`).
 Writers: a checkout that creates or stacks (`createOrExtend`), a renewal and an arrears
 card change (`advanceLocked`). A card check bought nothing and records nothing.
@@ -72,9 +73,16 @@ refund of B on 17 Dec restores 20 Dec.
 The refund backfill (`charges:reprocess-refunded`) goes through the same path, so running
 it reverts the payments of refunds it attributes.
 
-A fresh payment that resumed a lapsed one records no end before it, so its refund lapses
-it at the refund moment (the CRM, which keeps the previous end per contact, may restore
-that end instead when it is still ahead — only after a cancel taken back by paying).
+A fresh payment that resumed a lapsed one records that payment's end P as the end before
+it, so a refund with P still ahead (a cancel with time left, withdrawn by paying) puts the
+fresh payment back at P, cancelled from the refund — the date the CRM restores for the
+contact.
+
+Billing keeps these dates per payment; the CRM takes the maximum over the contact's
+subscriptions. Example: A renews sub-1 to 17 Jan (from its end E), sub-2 ends 20 Dec, A
+is refunded: billing puts sub-1 back at E, cancelled (or lapses it at the refund when E
+is not after it) and leaves sub-2 at 20 Dec; the CRM's max(E, 20 Dec) is the later of
+those two billing dates.
 
 ## Proof on Postgres
 
@@ -82,5 +90,6 @@ that end instead when it is still ahead — only after a cancel taken back by pa
 Docker): the extension writes, the locked refund target, the revert UPDATEs and
 `periodRefunded`, through the real pipeline — B4 above, restore → same-end renewal →
 checkout, a refunded early renewal cancelled and lapsed uncharged at the restored end
-then resumed by a checkout, a refund copy after a newer payment, a repurchase after a whole refund, a
+then resumed by a checkout, a refund of a payment that resumed a cancelled one, a refund
+copy after a newer payment, a repurchase after a whole refund, a
 pre-0031 order, and a renewal at P + 14 d.

@@ -506,14 +506,6 @@ export const createOrExtend =
     params: ApplyPaymentParams,
   ): Effect.Effect<ApplyPaymentResult, SqlError.SqlError> =>
     applyOnce(repo, params).pipe(
-      Effect.tap((result) =>
-        result.created
-          ? recordCredit(repo, params, result.subscriptionId, {
-              endBefore: null,
-              endAfter: result.periodEnd,
-            })
-          : Effect.void,
-      ),
       Effect.tap((result) => recordFirstMoney(repo, params, result)),
     );
 
@@ -541,7 +533,7 @@ const applyOnce = (
     // A one-time payment never extends and never collapses into the user's recurring
     // payment — always a new record, with no per-user cap.
     if (!params.recurring) {
-      return yield* insertNew(repo)(params, anchors);
+      return yield* insertCredited(repo, params, anchors, null);
     }
     const existing = yield* repo.findActiveRecurringByExternalUser(
       params.externalUserId,
@@ -588,6 +580,24 @@ const applyOnce = (
 /** A recurring charge with no live row to stack onto: a fresh row, resuming a lapsed
  * subscription's cadence when `lateCheckoutAnchor` says so. A card check bought no
  * period, so it never resumes. */
+/** A fresh row, recording the order that bought its end from `endBefore` (null: nothing
+ * paid before it on this payment; a resumed lapse's end, so a refund with that end still
+ * ahead restores it, as the CRM restores the contact's previous end). */
+const insertCredited = (
+  repo: PaymentRepo,
+  params: ApplyPaymentParams,
+  anchors: PeriodAnchors,
+  endBefore: Date | null,
+): Effect.Effect<ApplyPaymentResult, SqlError.SqlError> =>
+  insertNew(repo)(params, anchors).pipe(
+    Effect.tap((result) =>
+      recordCredit(repo, params, result.subscriptionId, {
+        endBefore,
+        endAfter: result.periodEnd,
+      }),
+    ),
+  );
+
 const insertRecurring = (
   repo: PaymentRepo,
   params: ApplyPaymentParams,
@@ -597,7 +607,12 @@ const insertRecurring = (
     ? insertNew(repo)(params, anchors)
     : lateCheckoutAnchor(repo, params).pipe(
         Effect.flatMap((resumeFrom) =>
-          insertNew(repo)(params, periodAnchors(params, resumeFrom)),
+          insertCredited(
+            repo,
+            params,
+            periodAnchors(params, resumeFrom),
+            resumeFrom,
+          ),
         ),
       );
 
