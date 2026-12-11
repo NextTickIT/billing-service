@@ -4,9 +4,13 @@ import { fileURLToPath } from 'node:url';
 
 import { SqlClient } from '@effect/sql';
 import { CheckoutSessionKind } from '@billing-service/shared';
-import { Effect, Logger } from 'effect';
+import { Effect, Logger, Option } from 'effect';
 
 import { enqueue } from '@/infra/queue/store.js';
+import {
+  ledgerClaimAdvance,
+  scheduleTick,
+} from '@/modules/billing/scheduler.js';
 import { PAYMENT_REBIND } from '@/modules/charge/contracts.js';
 import { makeChargeRepo } from '@/modules/charge/data-access.js';
 import { ChargePipeline } from '@/modules/charge/domain.js';
@@ -16,16 +20,19 @@ import {
   drain,
   type EffectScenario,
   expectRows,
+  onDate,
   registerHandlers,
   settlementHandler,
   withWorker,
 } from '@/modules/charge/test/e2e-harness.js';
 import { makeCheckoutRepo } from '@/modules/checkout/data-access.js';
+import { Outbox } from '@/modules/outbox/domain.js';
 import { makePaymentRepo } from '@/modules/payment/data-access.js';
 import { advanceLocked, isLive } from '@/modules/payment/domain.js';
 import { normalizeCallback } from '@/modules/wayforpay/callback.js';
 import { makePollerStateRepo } from '@/modules/wayforpay/poller-state.js';
 import { pollTick } from '@/modules/wayforpay/poller.js';
+import { lapseEnqueuer } from '@/worker-boot.js';
 
 /**
  * Refunds through the real queue and database (docs/34): a WayForPay refund of a settled
@@ -297,12 +304,90 @@ const CURRENT_ORDER = `SELECT string_agg(coalesce(x."orderRef", 'none'), ' | ' O
 const SET_STATUS = (status: number) =>
   `UPDATE payments SET status = ${String(status)} WHERE "externalUserId" = '${BUYER}'`;
 
+/** The buyer's payments, oldest first: whether a cancel is pending and since when. */
+const BUYER_CANCELS = `SELECT string_agg(coalesce(to_char("cancelRequestedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD'), 'none'), ' | ' ORDER BY "createdAt", id) FROM payments WHERE "externalUserId" = '${BUYER}'`;
+
+/** A scheduler tick on `isoDay` that must not charge anyone, then the worker's pass. */
+const tickWithoutCharging = (isoDay: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* scheduleTick(
+      {
+        subs: makePaymentRepo(sql),
+        client: {
+          charge: () => Effect.die('a refund-cancelled row was charged'),
+        },
+        ingest: (yield* ChargePipeline).ingest,
+        publish: (yield* Outbox).publish,
+        lapse: lapseEnqueuer(sql),
+        upstreamCancelled: () => Effect.succeed(false),
+        cancelUpstream: () => Effect.die('no upstream cancel expected'),
+        claimAdvance: ledgerClaimAdvance(sql),
+        mintPayNow: () => Effect.die('unused'),
+        recentProlongClaim: () => Effect.succeed(Option.none()),
+        createManualCheckout: () => Effect.die('no manual checkout expected'),
+      },
+      {
+        intervalSeconds: 60,
+        batchSize: 10,
+        upcomingChargeNoticeDays: [],
+        payNowClaimGraceSeconds: 3600,
+      },
+    ).pipe(onDate(new Date(`${isoDay}T00:00:00Z`)));
+    yield* drain;
+  });
+
 const ACTIVE = '0';
 const RENEWAL_FAILED = 2;
 const PAST_DUE = 1;
 const CANCELLED = '3';
 
 const refundDateScenarios: readonly EffectScenario[] = [
+  {
+    // A refund means a cancel (OPERATOR 2026-12-11): an early renewal refunded with days
+    // left keeps access to the restored end, is never charged there, lapses instead, and
+    // a checkout before that end + 14 d resumes from it.
+    name: 'refund dates: a refunded early renewal is cancelled, lapses uncharged at the restored end, and a checkout resumes it',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await run(paidOn('chk_b', '2026-12-15'));
+
+        await run(refundedOn('chk_b', '2026-12-17'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2026-12-20 next 2026-12-20`,
+            'back to the end before the renewal: access until then',
+          ],
+          [BUYER_CANCELS, '2026-12-17', 'cancelled from the refund moment'],
+        ]);
+
+        await run(tickWithoutCharging('2026-12-20'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-20..2026-12-20 next 2026-12-20`,
+            'the restored date lapses it, with no charge',
+          ],
+          [
+            `SELECT count(*) FROM charges WHERE status = 'succeeded'`,
+            '2',
+            'no charge beyond the two checkouts',
+          ],
+        ]);
+
+        await run(paidOn('chk_c', '2026-12-25'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-20..2026-12-20 next 2026-12-20 | ${ACTIVE} 2026-12-20..2027-01-20 next 2027-01-20`,
+            'the checkout before quarantine resumes from the restored end, active',
+          ],
+        ]);
+      }),
+  },
   {
     // A (to 20 Dec) then B stacked on 15 Dec (to 20 Jan). Refunding A, an order B stacked
     // on, changes nothing; refunding B then restores 20 Dec. C, paid on 18 Dec, stacks
@@ -332,9 +417,17 @@ const refundDateScenarios: readonly EffectScenario[] = [
             'the refund of the current extension restores the end before it',
           ],
           [CURRENT_ORDER, 'chk_a', 'the earlier extension is current again'],
+          [
+            BUYER_CANCELS,
+            '2026-12-17',
+            'the refund cancels it from the refund moment',
+          ],
         ]);
 
         await run(paidOn('chk_c', '2026-12-18'));
+        await expectRows(query, [
+          [BUYER_CANCELS, 'none', 'paying again withdraws the cancel'],
+        ]);
         await query(SET_STATUS(RENEWAL_FAILED));
         await run(paidOn('chk_d', '2027-01-25'));
         await expectRows(query, [

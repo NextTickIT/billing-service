@@ -5,8 +5,8 @@ import { refundRevert, type RefundTarget } from '@/modules/payment/domain.js';
 /*
  * What a refund does to the payment it reverses (OPERATOR 2026-12-11): the extension that
  * order bought is taken back, so the payment ends where it ended before that order and
- * the next charge falls there. When nothing paid remains at the refund moment, the
- * payment lapses from that moment. Only the extension that bought the current end is
+ * it is cancelled from the refund moment (a refund means a cancel). When nothing paid
+ * remains at the refund moment, the payment lapses from that moment. Only the extension that bought the current end is
  * taken back — decided by which extension it is, never by comparing dates; a refund of
  * any other order leaves the payment as it is.
  */
@@ -29,13 +29,14 @@ const cases: {
   expected: ReturnType<typeof refundRevert>;
 }[] = [
   {
-    role: 'the current extension refunded with days left returns to the end before it',
+    role: 'the current extension refunded with days left returns to the end before it, cancelled from the refund',
     target: target({}),
     refundAt: at('2026-12-16'),
     expected: {
       kind: 'restore',
       end: at('2026-12-20'),
       currentExtensionId: 'ext-a',
+      at: at('2026-12-16'),
     },
   },
   {

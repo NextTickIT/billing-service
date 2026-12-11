@@ -286,7 +286,8 @@ const recordCredit = (
 /** What a refund does to the payment it reverses (`refundRevert`). `legacy`: an order
  * from before extensions were recorded bought the current end — only mark the period
  * refunded, the dates stay. `restore`: back to the end before the refunded extension,
- * which becomes current again. `lapse`: nothing paid remains, the payment ends now. */
+ * which becomes current again, and cancelled at `at` as an explicit cancel is (a refund
+ * means a cancel). `lapse`: nothing paid remains, the payment ends now. */
 export type RefundRevert =
   | { readonly kind: 'none' }
   | { readonly kind: 'legacy' }
@@ -294,6 +295,7 @@ export type RefundRevert =
       readonly kind: 'restore';
       readonly end: Date;
       readonly currentExtensionId: string | null;
+      readonly at: Date;
     }
   | { readonly kind: 'lapse'; readonly at: Date };
 
@@ -316,9 +318,11 @@ export interface RefundTarget {
 /**
  * A refund takes back the extension its money bought (OPERATOR 2026-12-11), decided by
  * identity, never by comparing dates: only when the refunded order's extension is the one
- * that bought the current end. The payment returns to the end it had before it, and the
- * next charge falls there; when that end is not after the refund (or the order created
- * the payment), nothing paid remains and the payment lapses at the refund. A refund of
+ * that bought the current end. A refund means a cancel (OPERATOR 2026-12-11): the payment
+ * returns to the end it had before it and is cancelled from the refund moment, as an
+ * explicit cancel is — access until that end, never charged again unless a later payment
+ * withdraws the cancel. When that end is not after the refund (or the order created the
+ * payment), nothing paid remains and the payment lapses at the refund. A refund of
  * any other extension — an older one, or one a newer payment stacked on — changes
  * nothing: taking a slice out of the middle is not decided.
  */
@@ -338,6 +342,7 @@ export const refundRevert = (
         kind: 'restore',
         end: target.endBefore,
         currentExtensionId: target.previousExtensionId,
+        at: refundAt,
       }
     : { kind: 'lapse', at: refundAt };
 };

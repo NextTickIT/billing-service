@@ -167,7 +167,9 @@ export interface ChargeRepo {
   /**
    * Write what a refund takes back (`refundRevert`), under the lock `lockRefundTarget`
    * took. `legacy`: the period is marked refunded, no date moves. `restore`: the end and
-   * the next charge move back, the earlier extension is current again. `lapse`: the
+   * the next charge date move back, the earlier extension is current again, and the
+   * cancel is requested at the refund moment (the scheduler lapses it at that end instead
+   * of charging, as after an explicit cancel). `lapse`: the
    * payment is cancelled, ending (and never charged again) at the refund moment, its
    * period refunded.
    */
@@ -407,6 +409,7 @@ const applyRefundRevert =
           SET "currentPeriodEnd" = ${revert.end}, "nextPaymentDate" = ${revert.end},
               "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.end}),
               "currentExtensionId" = ${revert.currentExtensionId},
+              "cancelRequestedAt" = ${revert.at},
               "updatedAt" = now()
           WHERE id = ${paymentId}
         `.pipe(Effect.asVoid);

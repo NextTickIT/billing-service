@@ -52,11 +52,18 @@ comparing dates:
 
 | The refunded order | The end before it | Result |
 |---|---|---|
-| bought the current end | after the refund moment | the end and the next charge go back to it, and its extension is current again; still active |
+| bought the current end | after the refund moment | the end and the next charge date go back to it, its extension is current again, and the payment is cancelled from the refund moment (`cancelRequestedAt`), whether or not it was cancelled before |
 | bought the current end | none (it created the payment), or not after the refund moment | the payment is cancelled, ending (and never charged) at the refund moment; `periodRefunded` |
 | bought an earlier end (a newer order stacked on it, or a refund already lapsed the payment) | — | nothing changes (taking a slice out of the middle is not decided) |
 | is from before 0031 and bought the current end (its success is the payment's latest with a window) | — | the dates stay; `periodRefunded` |
 | is from before 0031 and did not | — | nothing changes |
+
+A refund means a cancel (OPERATOR 2026-12-11). After a restore, access lasts until the
+restored end; the scheduler never charges there: as after an explicit cancel, it lapses
+the payment instead (status Cancelled). A checkout before that end + 14 d resumes from it
+and withdraws the cancel, as for any cancel: stacked while the row is still live, a fresh
+row from the restored end once it lapsed. `nextPaymentDate` stays at the restored end (the
+column is NOT NULL; the pending cancel, not the date, is what stops the charge).
 
 A copy of a refund whose `payment_refunded` is already stored takes nothing back. Example:
 A to 20 Dec; B stacked on 15 Dec to 20 Jan; a refund of A on 16 Dec changes nothing; a
@@ -65,14 +72,15 @@ refund of B on 17 Dec restores 20 Dec.
 The refund backfill (`charges:reprocess-refunded`) goes through the same path, so running
 it reverts the payments of refunds it attributes.
 
-Not decided yet (OPERATOR): whether a refund restores a cancel the refunded payment
-withdrew. Today a fresh payment that resumed a cancelled one records no end before it, so
-its refund lapses it at the refund moment.
+A fresh payment that resumed a lapsed one records no end before it, so its refund lapses
+it at the refund moment (the CRM, which keeps the previous end per contact, may restore
+that end instead when it is still ahead — only after a cancel taken back by paying).
 
 ## Proof on Postgres
 
 `src/modules/charge/test/refund.e2e.ts`, the `refund dates:` scenarios (`npm run test:e2e`,
 Docker): the extension writes, the locked refund target, the revert UPDATEs and
 `periodRefunded`, through the real pipeline — B4 above, restore → same-end renewal →
-checkout, a refund copy after a newer payment, a repurchase after a whole refund, a
+checkout, a refunded early renewal cancelled and lapsed uncharged at the restored end
+then resumed by a checkout, a refund copy after a newer payment, a repurchase after a whole refund, a
 pre-0031 order, and a renewal at P + 14 d.

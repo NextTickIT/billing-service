@@ -135,6 +135,7 @@ interface FakePaymentPeriod {
   readonly currentEnd: Date;
   readonly lapsed: boolean;
   readonly refunded: boolean;
+  readonly cancelRequestedAt: Date | null;
 }
 
 /** The fake's answer to `findSettledOriginal`, ordered as the query is: the order's
@@ -240,10 +241,18 @@ const fakeQuarantineOps = (
 /** What each refund revert writes onto the fake's payment, as the UPDATE writes it. */
 const revertWrites = {
   legacy: (period: FakePaymentPeriod) => ({ ...period, refunded: true }),
-  restore: (period: FakePaymentPeriod, end: Date, current: string | null) => ({
+  restore: (
+    period: FakePaymentPeriod,
+    revert: {
+      readonly end: Date;
+      readonly currentExtensionId: string | null;
+      readonly at: Date;
+    },
+  ) => ({
     ...period,
-    currentEnd: end,
-    target: { ...period.target, currentExtensionId: current },
+    currentEnd: revert.end,
+    cancelRequestedAt: revert.at,
+    target: { ...period.target, currentExtensionId: revert.currentExtensionId },
   }),
   lapse: (period: FakePaymentPeriod, at: Date) => ({
     ...period,
@@ -280,11 +289,7 @@ const fakeRefundRevertOps = (
         revert.kind === 'legacy'
           ? revertWrites.legacy(period)
           : revert.kind === 'restore'
-            ? revertWrites.restore(
-                period,
-                revert.end,
-                revert.currentExtensionId,
-              )
+            ? revertWrites.restore(period, revert)
             : revertWrites.lapse(period, revert.at),
       );
     }),
@@ -1974,15 +1979,17 @@ const paymentPeriod = (
   currentEnd: day('2026-10-04'),
   lapsed: false,
   refunded: false,
+  cancelRequestedAt: null,
   ...over,
 });
 
 const refundRevertCases = [
   {
-    role: 'the current extension refunded with days left: back to the end before it, still active',
+    role: 'the current extension refunded with days left: back to the end before it, cancelled from the refund',
     period: paymentPeriod(),
     expected: {
       currentEnd: day('2026-09-20'),
+      cancelRequestedAt: refundCharge('x').occurredAt,
       lapsed: false,
       target: refundTarget({ currentExtensionId: 'ext-1' }),
     },
