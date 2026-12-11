@@ -13,23 +13,45 @@ status (the 0/1/3/5/7 retry ladder).
 
 ## A recurring checkout (`payment/domain.ts` `applyOnce`)
 
-| The payer's newest recurring payment | Paid | The new period starts |
+| The payer's recurring payment (live; else the one with the latest end) | Paid | The new period starts |
 |---|---|---|
 | live (Active/PastDue) | before P + 14 d | at P (stacked) |
 | live | at or after P + 14 d | at the payment |
 | renewal failed, or cancelled (the cancel counts as withdrawn) | before P + 14 d | at P, as a fresh row; the session's `startsAt` does not move it |
-| same | at or after P + 14 d | at the payment |
+| same | at or after P + 14 d | at the payment, or at a later `startsAt` |
 | same, but a card check created it and it never took money (P was the date the payer was paid elsewhere until) | — | at the payment |
-| none, or only one-time payments | — | at the payment |
+| none, or only one-time payments | — | at the payment, or at a later `startsAt` |
 
 A one-time checkout and a card check always count from the payment. A PastDue row with
 a pending cancel still stacks at P. Promo days and cycles apply on top of the start.
 
+"The latest end" picks the row that holds the real paid-until, not the newest row: a row
+created later and closed early (a campaign purchase cancelled for an offer) never shadows
+it.
+
+A future `startsAt` is a planned first start, not a late payment: the CRM's WayForPay
+migration sets it to the payer's legacy paid-until, and it is the only caller that sets
+one. Nothing resumed at or after P + 14 d, so the planned start stands (P = 7 Dec, paid
+21 Dec, `startsAt` 25 Dec, P28D → 25 Dec..22 Jan); before P + 14 d the resumed P wins.
+
 ## A renewal or arrears card change (`advanceLocked`)
 
 The same rule: stacked on P before P + 14 d; counted from the charge at or after it
-(P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan). Either way the credit withdraws
-a pending cancel, as a checkout does (`advanceAfterSuccess` clears `cancelRequestedAt`).
+(P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan).
+
+A payment the client made (an arrears card change) withdraws a pending cancel, as a
+checkout does. Our own scheduled charge keeps a cancel stamped at or after the moment it
+started (`advanceLocked(..., keepCancelFrom)`): the scheduler only charges a row with no
+cancel, so such a cancel came while the charge was in flight, and the client's last act
+was cancelling. They keep the period the charge paid for and lapse at its end.
+
+## Known, left as is
+
+- A period of 14 days or less resumed near P + 14 d can already be due when credited (P
+  plus the period is not after the payment), so the next charge is due at once.
+- A card check that never took money and lapsed: a new checkout counts from the payment,
+  but an arrears card change on that row stacks at its P (the arrears path does not read
+  the card-check fact).
 
 ## Refunds
 

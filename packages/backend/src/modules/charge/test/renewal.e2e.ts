@@ -57,6 +57,7 @@ import {
   seedSub,
   settlementHandler,
   withWorker,
+  onDate,
 } from '@/modules/charge/test/e2e-harness.js';
 import { makeCheckoutRepo } from '@/modules/checkout/data-access.js';
 import {
@@ -161,8 +162,8 @@ const schedulerAdvance = (
   sub: Payment,
 ) =>
   ledgerClaimAdvance(sql)(orderReferenceOf(sub))(
-    // Charged on its due date, as the scheduler does.
-    advanceLocked(subs, orderReferenceOf(sub))(
+    // Charged on its due date, as the scheduler does; a cancel stamped since stays.
+    advanceLocked(subs, orderReferenceOf(sub), sub.nextPaymentDate)(
       sub.id,
       sub.period,
       sub.nextPaymentDate,
@@ -2033,9 +2034,19 @@ const currencyMismatch: EffectScenario = {
 };
 
 const CANCEL_END = new Date('2026-12-07T00:00:00Z');
+const CANCEL_CREDIT = new Date('2026-12-10T00:00:00Z');
+const RESUMED_END = '2027-01-04T00:00:00.000Z';
 
-/** A past-due payment with a pending cancel, credited by the scheduler on `creditedAt`. */
-const advanceCancelled = (externalUserId: string, creditedAt: Date) =>
+/** A past-due payment due on `CANCEL_CREDIT` whose client cancelled (stamped now, after
+ * that date), then `credit` applied to it; the row as it stands after. */
+const creditCancelled = (
+  externalUserId: string,
+  credit: (
+    sql: SqlClient.SqlClient,
+    subs: PaymentRepo,
+    sub: Payment,
+  ) => Effect.Effect<unknown, unknown>,
+) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const subs = makePaymentRepo(sql);
@@ -2043,37 +2054,95 @@ const advanceCancelled = (externalUserId: string, creditedAt: Date) =>
       externalUserId,
       end: CANCEL_END,
       status: PaymentStatus.PastDue,
-      nextPaymentDate: creditedAt,
+      nextPaymentDate: CANCEL_CREDIT,
       retryAttempt: 1,
       firstFailureAt: CANCEL_END,
     });
     yield* subs.requestCancel(sub.id);
-    yield* schedulerAdvance(sql, subs, sub);
+    yield* credit(sql, subs, sub);
     return yield* current(subs, sub.id);
   });
 
-const renewalWithdrawsCancel: EffectScenario = {
-  // OPERATOR 2026-12-11: any payment before P + 14 d after a cancel counts from P and
-  // withdraws the cancel, a scheduled renewal as a checkout does.
-  name: 'renewal: a scheduled renewal credited before quarantine withdraws a pending cancel and counts from the old paid-until',
+/** The client's own arrears payment on `CANCEL_CREDIT` (no cancel kept). */
+const clientArrears = (
+  _sql: SqlClient.SqlClient,
+  subs: PaymentRepo,
+  sub: Payment,
+) =>
+  advanceLocked(subs, 'ord_client_arrears')(
+    sub.id,
+    sub.period,
+    CANCEL_CREDIT,
+    isLive,
+  );
+
+const schedulerKeepsLateCancel: EffectScenario = {
+  // AGENT decision 2026-12-11: a cancel stamped while our own auto-charge was in flight
+  // stays — the client's last act was cancelling. They keep the time the charge paid for
+  // (from the old paid-until, before P + 14 d) and lapse at its end.
+  name: 'renewal: a cancel stamped while the scheduled charge was in flight stays; the paid time counts from the old paid-until',
   run: ({ config }) =>
     withWorker(config, async (run) => {
       const settled = await run(
-        advanceCancelled('sp:cancel-renew', new Date('2026-12-10T00:00:00Z')),
+        creditCancelled('sp:cancel-inflight', (sql, subs, sub) =>
+          schedulerAdvance(sql, subs, sub),
+        ),
       );
 
-      assert.equal(settled.cancelRequestedAt, null, 'the cancel is withdrawn');
-      assert.equal(settled.status, PaymentStatus.Active, 'active again');
+      assert.notEqual(settled.cancelRequestedAt, null, 'the cancel stays');
+      assert.equal(
+        settled.status,
+        PaymentStatus.Active,
+        'active until its end',
+      );
       assert.equal(
         settled.currentPeriodEnd.toISOString(),
-        '2027-01-04T00:00:00.000Z',
+        RESUMED_END,
         'stacked on the old paid-until',
       );
     }),
 };
 
+const clientPaymentWithdrawsCancel: EffectScenario = {
+  // OPERATOR 2026-12-11: the client paying before P + 14 d after a cancel counts from P and
+  // withdraws the cancel; the next due date is then charged, not lapsed.
+  name: "renewal: the client's own arrears payment withdraws a pending cancel, and the next due date is charged, not lapsed",
+  run: ({ config }) =>
+    withWorker(config, async (run) => {
+      const settled = await run(
+        creditCancelled('sp:cancel-client', clientArrears),
+      );
+      assert.equal(settled.cancelRequestedAt, null, 'the cancel is withdrawn');
+      assert.equal(settled.status, PaymentStatus.Active, 'active again');
+      assert.equal(
+        settled.currentPeriodEnd.toISOString(),
+        RESUMED_END,
+        'stacked on the old paid-until',
+      );
+
+      const charged = await run(
+        tick({ client: approving }).pipe(
+          onDate(new Date(RESUMED_END)),
+          Effect.andThen(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              current(makePaymentRepo(sql), settled.id),
+            ),
+          ),
+        ),
+      );
+
+      assert.equal(charged.status, PaymentStatus.Active, 'charged, not lapsed');
+      assert.equal(
+        charged.currentPeriodEnd.toISOString(),
+        '2027-02-01T00:00:00.000Z',
+        'the due date was charged for another period',
+      );
+    }),
+};
+
 export const renewalScenarios: readonly EffectScenario[] = [
-  renewalWithdrawsCancel,
+  schedulerKeepsLateCancel,
+  clientPaymentWithdrawsCancel,
   t15FailureInjection,
   t16BarrierSchedulerAdvance,
   t16BarrierRollback,
