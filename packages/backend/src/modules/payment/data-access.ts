@@ -144,13 +144,14 @@ export interface PaymentRepo {
   /**
    * The write of a credited renewal or arrears charge: the anchors, Active, dunning reset,
    * and a pending cancel withdrawn — the client paying un-cancels, as a paid prolongation
-   * does (OPERATOR 2026-12-11). With `keepCancelFrom`, a cancel stamped at or after it is
-   * kept: our own auto-charge started then, and the client's last act was cancelling.
+   * does (OPERATOR 2026-12-11). With `keepCancel`, any cancel present is kept: our own
+   * auto-charge only starts on a row with none, so a cancel there now arrived while the
+   * charge was in flight, and the client's last act was cancelling.
    */
   readonly advanceAfterSuccess: (
     id: string,
     anchor: AdvanceAnchor,
-    keepCancelFrom?: Date | null,
+    keepCancel?: boolean,
   ) => Effect.Effect<void, SqlError.SqlError>;
   readonly recordRetry: (
     id: string,
@@ -388,7 +389,7 @@ const extend =
 
 const advanceAfterSuccess =
   (sql: SqlClient.SqlClient) =>
-  (id: string, anchor: AdvanceAnchor, keepCancelFrom: Date | null = null) =>
+  (id: string, anchor: AdvanceAnchor, keepCancel = false) =>
     sql`
       UPDATE payments
       SET status = ${PaymentStatus.Active},
@@ -397,8 +398,7 @@ const advanceAfterSuccess =
           "nextPaymentDate" = ${anchor.nextPaymentDate},
           "firstFailureAt" = NULL, "retryAttempt" = 0,
           "cancelRequestedAt" = CASE
-            WHEN "cancelRequestedAt" >= ${keepCancelFrom}::timestamptz
-              THEN "cancelRequestedAt"
+            WHEN ${keepCancel} THEN "cancelRequestedAt"
           END,
           "updatedAt" = now()
       WHERE id = ${id}

@@ -27,12 +27,15 @@ a pending cancel still stacks at P. Promo days and cycles apply on top of the st
 
 "The latest end" picks the row that holds the real paid-until, not the newest row: a row
 created later and closed early (a campaign purchase cancelled for an offer) never shadows
-it.
+it. When ends tie, a row that took money outranks an unpaid card check, so a card check's
+promise never hides the paid row (both end 7 Dec, paid 17 Dec → 7 Dec..4 Jan).
 
 A future `startsAt` is a planned first start, not a late payment: the CRM's WayForPay
 migration sets it to the payer's legacy paid-until, and it is the only caller that sets
 one. Nothing resumed at or after P + 14 d, so the planned start stands (P = 7 Dec, paid
 21 Dec, `startsAt` 25 Dec, P28D → 25 Dec..22 Jan); before P + 14 d the resumed P wins.
+The general checkout API still accepts a future `startsAt` from any caller: that only the
+migration sets one is a fact about today's callers, and nothing enforces it.
 
 ## A renewal or arrears card change (`advanceLocked`)
 
@@ -40,10 +43,10 @@ The same rule: stacked on P before P + 14 d; counted from the charge at or after
 (P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan).
 
 A payment the client made (an arrears card change) withdraws a pending cancel, as a
-checkout does. Our own scheduled charge keeps a cancel stamped at or after the moment it
-started (`advanceLocked(..., keepCancelFrom)`): the scheduler only charges a row with no
-cancel, so such a cancel came while the charge was in flight, and the client's last act
-was cancelling. They keep the period the charge paid for and lapse at its end.
+checkout does. Our own scheduled charge keeps any cancel present when it credits
+(`advanceLocked(..., keepCancel = true)`), with no clock comparison: the scheduler only
+charges a row with no cancel, so a cancel there now came while the charge was in flight,
+and the client's last act was cancelling. They keep the period the charge paid for and lapse at its end.
 
 ## Known, left as is
 
