@@ -524,7 +524,10 @@ const refundDateScenarios: readonly EffectScenario[] = [
       }),
   },
   {
-    name: 'refund dates: a refund of an order from before extensions were recorded marks its period refunded',
+    // B-B1 and the legacy chain (Codex r4): a refund of a pre-extension order cancels the
+    // payment; a payment credited onto that refunded time records no end before it, so
+    // its own refund lapses the payment instead of giving the refunded time back.
+    name: 'refund dates: a refund of an order from before extensions cancels the payment, and a later refunded payment never gives its time back',
     run: ({ config, query }) =>
       withWorker(config, async (run) => {
         await run(registerHandlers);
@@ -534,13 +537,58 @@ const refundDateScenarios: readonly EffectScenario[] = [
         );
 
         await run(refundedOn('chk_a', '2026-11-25'));
-
         await expectRows(query, [
           [
             BUYER_ROWS,
             `${ACTIVE} 2026-11-20..2026-12-20 next 2026-12-20 refunded`,
             'the dates stay as before extensions; the period is marked refunded',
           ],
+          [BUYER_CANCELS, '2026-11-25', 'cancelled from the refund'],
+        ]);
+
+        await run(paidOn('chk_b', '2026-11-27'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-27..2026-12-27 next 2026-12-27`,
+            'paid onto refunded time: counted from the payment, the cancel withdrawn',
+          ],
+          [BUYER_CANCELS, 'none', 'paying again withdraws the cancel'],
+        ]);
+
+        await run(refundedOn('chk_b', '2026-11-28'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-27..2026-11-28 next 2026-11-28 refunded`,
+            'nothing paid remains: lapsed at the refund, the refunded 20 Dec never returns',
+          ],
+        ]);
+      }),
+  },
+  {
+    // Codex r4 billing 4: a refund takes back exactly its extension; days an operator
+    // deferred after it stay (P 20 Dec, renewal to 17 Jan, +3 → 20 Jan, refund → 23 Dec).
+    name: 'refund dates: a refund after a deferral keeps the deferred days on top of the end before it',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await run(paidOn('chk_b', '2026-11-22'));
+        await query(
+          `UPDATE payments SET "currentPeriodEnd" = "currentPeriodEnd" + interval '3 days', "nextPaymentDate" = "currentPeriodEnd" + interval '3 days' WHERE "externalUserId" = '${BUYER}'`,
+        );
+
+        await run(refundedOn('chk_b', '2026-11-25'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2026-12-23 next 2026-12-23`,
+            'the end before chk_b (20 Dec) plus the 3 deferred days',
+          ],
+          [BUYER_CANCELS, '2026-11-25', 'cancelled from the refund'],
+          [CURRENT_ORDER, 'chk_a', "chk_a's extension is current again"],
         ]);
       }),
   },

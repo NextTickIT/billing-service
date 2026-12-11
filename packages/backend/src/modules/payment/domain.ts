@@ -262,12 +262,21 @@ const creditOnto = (
   row: Payment,
   length: string,
   at: Date,
-): Effect.Effect<AdvanceAnchor, SqlError.SqlError> =>
-  repo
-    .resumeFacts(row.id)
-    .pipe(
-      Effect.map((facts) => creditAnchors(row, facts.refunded, length, at)),
-    );
+): Effect.Effect<Credited, SqlError.SqlError> =>
+  repo.resumeFacts(row.id).pipe(
+    Effect.map((facts) => ({
+      anchors: creditAnchors(row, facts.refunded, length, at),
+      endBefore: facts.refunded ? null : row.currentPeriodEnd,
+    })),
+  );
+
+/** A credit onto an existing row: its anchors, and the end recorded before its order —
+ * null when a refund had taken back the time ending there, so a refund of this order
+ * never gives that time back. */
+interface Credited {
+  readonly anchors: AdvanceAnchor;
+  readonly endBefore: Date | null;
+}
 
 /**
  * Record that the order behind `params` bought the end `ends.endAfter` (docs/35). A card
@@ -284,13 +293,15 @@ const recordCredit = (
     : repo.recordExtension(id, { orderRef: params.moneyRef, ...ends });
 
 /** What a refund does to the payment it reverses (`refundRevert`). `legacy`: an order
- * from before extensions were recorded bought the current end — only mark the period
- * refunded, the dates stay. `restore`: back to the end before the refunded extension,
- * which becomes current again, and cancelled at `at` as an explicit cancel is (a refund
- * means a cancel). `lapse`: nothing paid remains, the payment ends now. */
+ * from before extensions were recorded bought the current end — the dates stay (what it
+ * bought is unknown), the period is marked refunded and the payment cancelled at `at`.
+ * `restore`: back to the end before the refunded extension plus any days deferred since,
+ * that extension's predecessor current again, and cancelled at `at` as an explicit
+ * cancel is (a refund means a cancel). `lapse`: nothing paid remains, the payment ends
+ * now. */
 export type RefundRevert =
   | { readonly kind: 'none' }
-  | { readonly kind: 'legacy' }
+  | { readonly kind: 'legacy'; readonly at: Date }
   | {
       readonly kind: 'restore';
       readonly end: Date;
@@ -306,8 +317,13 @@ export interface RefundTarget {
   readonly currentExtensionId: string | null;
   /** The refunded order's extension on this payment; null when it recorded none. */
   readonly extensionId: string | null;
-  /** The end before the refunded extension; null when it created the payment. */
+  /** The end before the refunded extension; null when it created the payment, or when
+   * it was credited onto time a refund had already taken back. */
   readonly endBefore: Date | null;
+  /** The end the refunded extension bought; null when it recorded none. */
+  readonly endAfter: Date | null;
+  /** The payment's current end: `endAfter` plus any days deferred since. */
+  readonly currentEnd: Date;
   /** The extension current before the refunded one. */
   readonly previousExtensionId: string | null;
   /** No extension recorded since, and the refunded success is the payment's latest one
@@ -319,9 +335,10 @@ export interface RefundTarget {
  * A refund takes back the extension its money bought (OPERATOR 2026-12-11), decided by
  * identity, never by comparing dates: only when the refunded order's extension is the one
  * that bought the current end. A refund means a cancel (OPERATOR 2026-12-11): the payment
- * returns to the end it had before it and is cancelled from the refund moment, as an
- * explicit cancel is — access until that end, never charged again unless a later payment
- * withdraws the cancel. When that end is not after the refund (or the order created the
+ * returns to the end it had before it — plus the days a deferral granted since, which the
+ * refunded money did not buy — and is cancelled from the refund moment, as an explicit
+ * cancel is: access until that end, never charged again unless a later payment withdraws
+ * the cancel. When that end is not after the refund (or the order created the
  * payment), nothing paid remains and the payment lapses at the refund. A refund of
  * any other extension — an older one, or one a newer payment stacked on — changes
  * nothing: taking a slice out of the middle is not decided.
@@ -331,21 +348,34 @@ export const refundRevert = (
   refundAt: Date,
 ): RefundRevert => {
   if (target.extensionId === null) {
-    return target.legacyCurrent ? { kind: 'legacy' } : { kind: 'none' };
+    return target.legacyCurrent
+      ? { kind: 'legacy', at: refundAt }
+      : { kind: 'none' };
   }
   if (target.extensionId !== target.currentExtensionId) {
     return { kind: 'none' };
   }
-  return target.endBefore !== null &&
-    target.endBefore.getTime() > refundAt.getTime()
+  const end = restoredEnd(target);
+  return end !== null && end.getTime() > refundAt.getTime()
     ? {
         kind: 'restore',
-        end: target.endBefore,
+        end,
         currentExtensionId: target.previousExtensionId,
         at: refundAt,
       }
     : { kind: 'lapse', at: refundAt };
 };
+
+/** The end before the refunded extension, moved by the days deferred since it (the
+ * current end past the end it bought); null when nothing paid preceded it. */
+const restoredEnd = (target: RefundTarget): Date | null =>
+  target.endBefore === null || target.endAfter === null
+    ? null
+    : new Date(
+        target.endBefore.getTime() +
+          target.currentEnd.getTime() -
+          target.endAfter.getTime(),
+      );
 
 /** Insert a fresh Payment. A one-time payment stores no reusable token (it is never
  * charged again) and is `recurring: false`, so the scheduler — which only selects
@@ -551,7 +581,7 @@ const applyOnce = (
       }
       // The promo is dropped here: a live contact paying a promo link stacks the paid
       // period only, never free time.
-      const stacked = yield* creditOnto(
+      const { anchors: stacked, endBefore } = yield* creditOnto(
         repo,
         row,
         paidLength(params),
@@ -569,7 +599,7 @@ const applyOnce = (
         metadata: params.metadata,
       });
       yield* recordCredit(repo, params, row.id, {
-        endBefore: row.currentPeriodEnd,
+        endBefore,
         endAfter: stacked.currentPeriodEnd,
       });
       return prolongedResult(row, stacked, params.metadata, terms);
@@ -647,11 +677,12 @@ export const advanceLocked =
         if (Option.isNone(locked) || !guard(locked.value)) {
           return Option.none();
         }
-        const anchors = yield* creditOnto(repo, locked.value, period, at);
+        const credited = yield* creditOnto(repo, locked.value, period, at);
+        const anchors = credited.anchors;
         yield* repo.advanceAfterSuccess(id, anchors);
         yield* repo.recordExtension(id, {
           orderRef: moneyRef,
-          endBefore: locked.value.currentPeriodEnd,
+          endBefore: credited.endBefore,
           endAfter: anchors.currentPeriodEnd,
         });
         // Every advance credits a period for money taken under `moneyRef`.

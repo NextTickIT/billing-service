@@ -588,3 +588,49 @@ describe('a renewal or arrears charge credited to a payment', () => {
     ]);
   });
 });
+
+const refundedLive = { sub_live: { refunded: true, unpaidCardCheck: false } };
+
+describe('a credit onto time a refund took back', () => {
+  it('a renewal records no end before its order, so its refund never gives that time back', () => {
+    const { repo, extensions } = repoWith([liveRow], refundedLive, liveRow);
+
+    Effect.runSync(
+      advanceLocked(repo, 'ord_renew')(
+        'sub_live',
+        'P28D',
+        at('2026-12-10T12:00:00.000Z'),
+        () => true,
+      ),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_live',
+        orderRef: 'ord_renew',
+        endBefore: null,
+        endAfter: at('2027-01-07T12:00:00.000Z'),
+      },
+    ]);
+  });
+
+  it('a checkout onto the live payment records no end before its order', () => {
+    const { repo, extensions } = repoWith([liveRow], refundedLive, liveRow);
+
+    Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-10T12:00:00.000Z'),
+        moneyRef: 'ord_after_refund',
+      }),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_live',
+        orderRef: 'ord_after_refund',
+        endBefore: null,
+        endAfter: at('2027-01-07T12:00:00.000Z'),
+      },
+    ]);
+  });
+});

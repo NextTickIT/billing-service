@@ -17,7 +17,8 @@ import { Effect } from 'effect';
  *
  * Backfill: a payment whose latest success that reported a window has a stored
  * `payment_refunded` carries a refunded current period (refunds before this migration
- * never moved the dates). Driven by the refund events, which are few; the
+ * never moved the dates); a card check that never took money has no paid period to
+ * mark. Driven by the refund events, which are few; the
  * `domain_events ("aggregateId")` index serves it and the same check at refund time for an
  * order from before this migration (`ChargeRepo.lockRefundTarget`). Building the index
  * blocks outbox writes while it scans the table.
@@ -48,6 +49,7 @@ export default Effect.flatMap(SqlClient.SqlClient, (sql) =>
         FROM (SELECT DISTINCT "aggregateId" FROM domain_events
               WHERE name = 'payment_refunded') r
         WHERE p.id::text = r."aggregateId"
+          AND NOT (p."firstCharge" = 'card_check' AND p."firstMoneyAt" IS NULL)
           AND (SELECT s.id FROM domain_events s
                WHERE s."aggregateId" = r."aggregateId"
                  AND s.name IN ('initial_payment_succeeded', 'recurring_payment_succeeded',

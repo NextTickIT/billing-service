@@ -240,7 +240,11 @@ const fakeQuarantineOps = (
 
 /** What each refund revert writes onto the fake's payment, as the UPDATE writes it. */
 const revertWrites = {
-  legacy: (period: FakePaymentPeriod) => ({ ...period, refunded: true }),
+  legacy: (period: FakePaymentPeriod, at: Date) => ({
+    ...period,
+    refunded: true,
+    cancelRequestedAt: period.cancelRequestedAt ?? at,
+  }),
   restore: (
     period: FakePaymentPeriod,
     revert: {
@@ -273,8 +277,12 @@ const fakeRefundRevertOps = (
       Option.fromNullable(rows.paymentPeriods.get(paymentId)).pipe(
         Option.map((period) =>
           period.orderRef === orderRef
-            ? period.target
-            : { ...period.target, extensionId: null },
+            ? { ...period.target, currentEnd: period.currentEnd }
+            : {
+                ...period.target,
+                currentEnd: period.currentEnd,
+                extensionId: null,
+              },
         ),
       ),
     ),
@@ -287,7 +295,7 @@ const fakeRefundRevertOps = (
       rows.paymentPeriods.set(
         paymentId,
         revert.kind === 'legacy'
-          ? revertWrites.legacy(period)
+          ? revertWrites.legacy(period, revert.at)
           : revert.kind === 'restore'
             ? revertWrites.restore(period, revert)
             : revertWrites.lapse(period, revert.at),
@@ -1966,6 +1974,8 @@ const refundTarget = (over: Partial<RefundTarget> = {}): RefundTarget => ({
   currentExtensionId: 'ext-2',
   extensionId: 'ext-2',
   endBefore: day('2026-09-20'),
+  endAfter: day('2026-10-04'),
+  currentEnd: day('2026-10-04'),
   previousExtensionId: 'ext-1',
   legacyCurrent: false,
   ...over,
@@ -2016,12 +2026,26 @@ const refundRevertCases = [
     expected: { currentEnd: day('2026-10-04'), lapsed: false, refunded: false },
   },
   {
-    role: 'an order from before extensions that bought the current end: marked refunded, dates kept',
+    role: 'an order from before extensions that bought the current end: marked refunded and cancelled from the refund, dates kept',
     period: paymentPeriod({
       orderRef: 'ref-other',
       target: refundTarget({ currentExtensionId: null, legacyCurrent: true }),
     }),
-    expected: { currentEnd: day('2026-10-04'), lapsed: false, refunded: true },
+    expected: {
+      currentEnd: day('2026-10-04'),
+      lapsed: false,
+      refunded: true,
+      cancelRequestedAt: refundCharge('x').occurredAt,
+    },
+  },
+  {
+    role: 'the current extension refunded after a deferral: the deferred days stay on top of the end before it',
+    period: paymentPeriod({ currentEnd: day('2026-10-07') }),
+    expected: {
+      currentEnd: day('2026-09-23'),
+      cancelRequestedAt: refundCharge('x').occurredAt,
+      lapsed: false,
+    },
   },
 ];
 

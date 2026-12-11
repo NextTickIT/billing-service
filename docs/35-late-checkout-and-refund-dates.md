@@ -15,8 +15,9 @@ status (the 0/1/3/5/7 retry ladder).
 
 Every order whose money moves a payment's end records one `payment_extensions` row: the
 order reference, the end before it (`endBefore`: NULL for the order that created the
-payment, except a fresh payment that resumed a lapsed one records that payment's end P),
-the end after it, and the extension that was current before it. The payment
+payment, except a fresh payment that resumed a lapsed one records that payment's end P;
+NULL too for an order credited onto time a refund had taken back, `periodRefunded`), the
+end after it, and the extension that was current before it. The payment
 points at the one that bought its current end (`payments."currentExtensionId"`).
 Writers: a checkout that creates or stacks (`createOrExtend`), a renewal and an arrears
 card change (`advanceLocked`). A card check bought nothing and records nothing.
@@ -55,10 +56,10 @@ comparing dates:
 
 | The refunded order | The end before it | Result |
 |---|---|---|
-| bought the current end | after the refund moment | the end and the next charge date go back to it, its extension is current again, and the payment is cancelled from the refund moment (`cancelRequestedAt`), whether or not it was cancelled before |
+| bought the current end | after the refund moment (counting days deferred since the order) | the end and the next charge date go back to it, plus any days deferred since the order, its extension is current again, and the payment is cancelled from the refund moment (`cancelRequestedAt`), whether or not it was cancelled before |
 | bought the current end | none (it created the payment), or not after the refund moment | the payment is cancelled, ending (and never charged) at the refund moment; `periodRefunded` |
 | bought an earlier end (a newer order stacked on it, or a refund already lapsed the payment) | — | nothing changes (taking a slice out of the middle is not decided) |
-| is from before 0031 and bought the current end (its success is the payment's latest with a window) | — | the dates stay; `periodRefunded` |
+| is from before 0031 and bought the current end (its success is the payment's latest with a window) | — | the dates stay (what it bought is unknown); `periodRefunded`, and the payment is cancelled from the refund moment unless already cancelled |
 | is from before 0031 and did not | — | nothing changes |
 
 A refund means a cancel (OPERATOR 2026-12-11). After a restore, access lasts until the
@@ -67,6 +68,17 @@ the payment instead (status Cancelled). A checkout before that end + 14 d resume
 and withdraws the cancel, as for any cancel: stacked while the row is still live, a fresh
 row from the restored end once it lapsed. `nextPaymentDate` stays at the restored end (the
 column is NOT NULL; the pending cancel, not the date, is what stops the charge).
+
+A refund takes back exactly the time its order bought. A deferral moves the end without
+a new extension, so its days stay: P 20 Dec, a renewal to 17 Jan, deferred +3 to 20 Jan,
+the renewal refunded on 25 Dec → 23 Dec, cancelled. When the order created the payment or
+was credited onto refunded time, nothing paid precedes it and the payment lapses at the
+refund, deferred days included.
+
+A payment credited onto a period a pre-0031 refund marked refunded counts from the
+payment and records no end before it, so its own refund lapses the payment: the refunded
+end never returns. A card check's 1 USD verify refund is settled by the card-check step
+and never reaches this path (no fixed success, no `payment_refunded`).
 
 A copy of a refund whose `payment_refunded` is already stored takes nothing back. Example:
 A to 20 Dec; B stacked on 15 Dec to 20 Jan; a refund of A on 16 Dec changes nothing; a
@@ -93,5 +105,7 @@ Docker): the extension writes, the locked refund target, the revert UPDATEs and
 `periodRefunded`, through the real pipeline — B4 above, restore → same-end renewal →
 checkout, a refunded early renewal cancelled and lapsed uncharged at the restored end
 then resumed by a checkout, a refund of a payment that resumed a cancelled one, a refund
-copy after a newer payment, a repurchase after a whole refund, a
-pre-0031 order, and a renewal at P + 14 d.
+copy after a newer payment, a repurchase after a whole refund, a pre-0031 order
+(cancelled, then a payment and its refund lapse it), a refund after a deferral, and a
+renewal at P + 14 d. `test/e2e/card-check-charge.e2e.ts` proves the verify refund leaves
+the card-checked payment untouched.

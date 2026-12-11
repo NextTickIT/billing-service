@@ -373,7 +373,7 @@ const lockRefundTarget =
       Effect.andThen(
         sql<RefundTarget>`
           SELECT p."currentExtensionId", x.id AS "extensionId", x."endBefore",
-            x."previousExtensionId",
+            x."endAfter", p."currentPeriodEnd" AS "currentEnd", x."previousExtensionId",
             (p."currentExtensionId" IS NULL AND ${originalEventId} = (
               SELECT s.id FROM domain_events s
               WHERE s."aggregateId" = p.id::text
@@ -400,7 +400,10 @@ const applyRefundRevert =
     switch (revert.kind) {
       case 'legacy':
         return sql`
-          UPDATE payments SET "periodRefunded" = true, "updatedAt" = now()
+          UPDATE payments
+          SET "periodRefunded" = true,
+              "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
+              "updatedAt" = now()
           WHERE id = ${paymentId}
         `.pipe(Effect.asVoid);
       case 'restore':

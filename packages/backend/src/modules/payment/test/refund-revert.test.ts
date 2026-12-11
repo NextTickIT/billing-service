@@ -6,8 +6,9 @@ import { refundRevert, type RefundTarget } from '@/modules/payment/domain.js';
  * What a refund does to the payment it reverses (OPERATOR 2026-12-11): the extension that
  * order bought is taken back, so the payment ends where it ended before that order and
  * it is cancelled from the refund moment (a refund means a cancel). When nothing paid
- * remains at the refund moment, the payment lapses from that moment. Only the extension that bought the current end is
- * taken back — decided by which extension it is, never by comparing dates; a refund of
+ * remains at the refund moment, the payment lapses from that moment. Days a deferral
+ * granted after that order stay: the refunded money did not buy them. Only the extension
+ * that bought the current end is taken back — decided by which extension it is, never by comparing dates; a refund of
  * any other order leaves the payment as it is.
  */
 
@@ -17,6 +18,8 @@ const target = (overrides: Partial<RefundTarget>): RefundTarget => ({
   currentExtensionId: 'ext-b',
   extensionId: 'ext-b',
   endBefore: at('2026-12-20'),
+  endAfter: at('2027-01-17'),
+  currentEnd: at('2027-01-17'),
   previousExtensionId: 'ext-a',
   legacyCurrent: false,
   ...overrides,
@@ -37,6 +40,28 @@ const cases: {
       end: at('2026-12-20'),
       currentExtensionId: 'ext-a',
       at: at('2026-12-16'),
+    },
+  },
+  {
+    role: 'the current extension refunded after a deferral keeps the deferred days on top of the end before it',
+    target: target({ currentEnd: at('2027-01-20') }),
+    refundAt: at('2026-12-16'),
+    expected: {
+      kind: 'restore',
+      end: at('2026-12-23'),
+      currentExtensionId: 'ext-a',
+      at: at('2026-12-16'),
+    },
+  },
+  {
+    role: 'deferred days that carry the end before it past the refund moment restore it',
+    target: target({ currentEnd: at('2027-01-20') }),
+    refundAt: at('2026-12-22'),
+    expected: {
+      kind: 'restore',
+      end: at('2026-12-23'),
+      currentExtensionId: 'ext-a',
+      at: at('2026-12-22'),
     },
   },
   {
@@ -70,14 +95,14 @@ const cases: {
     expected: { kind: 'none' },
   },
   {
-    role: 'an order from before extensions that bought the current end only marks it refunded',
+    role: 'an order from before extensions that bought the current end marks it refunded, cancelled from the refund',
     target: target({
       currentExtensionId: null,
       extensionId: null,
       legacyCurrent: true,
     }),
     refundAt: at('2026-12-16'),
-    expected: { kind: 'legacy' },
+    expected: { kind: 'legacy', at: at('2026-12-16') },
   },
   {
     role: 'an order from before extensions that did not buy the current end changes nothing',
