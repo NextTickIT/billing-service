@@ -361,10 +361,10 @@ describe('a card check after an unpaid lapse', () => {
 });
 
 /*
- * A future `startsAt` is a planned first start: the CRM's WayForPay migration sets it to
- * the payer's legacy paid-until (the only caller that sets one). Before P + 14 d the later
- * of the resumed P and the planned start wins (paid time is never cut); at or after,
- * nothing is resumed and the planned start stands.
+ * `startsAt` is the payer's legacy paid-until: the CRM's WayForPay migration sets it (the
+ * only caller that sets one). Before P + 14 d a resumed checkout starts at the later of P
+ * and `startsAt`, past or future (paid time is never cut). At or after, nothing is
+ * resumed: a future `startsAt` beats the payment, a past one is ignored.
  */
 const plannedStartCases: {
   role: string;
@@ -412,7 +412,7 @@ const plannedStartCases: {
     expectedEnd: '2027-01-14T09:00:00.000Z',
   },
   {
-    role: 'in quarantine a start date already past is ignored: counts from the payment',
+    role: 'exactly when quarantine starts a start date already past is ignored: counts from the payment',
     history: [makePayment()],
     paidAt: '2026-12-21T00:00:00.000Z',
     startsAt: '2026-12-15T00:00:00.000Z',
@@ -420,7 +420,7 @@ const plannedStartCases: {
     expectedEnd: '2027-01-18T00:00:00.000Z',
   },
   {
-    role: 'in quarantine the planned start stands',
+    role: 'exactly when quarantine starts a future start date stands',
     history: [makePayment()],
     paidAt: '2026-12-21T00:00:00.000Z',
     startsAt: '2026-12-25T00:00:00.000Z',
@@ -429,7 +429,7 @@ const plannedStartCases: {
   },
 ];
 
-describe('a checkout with a future planned start after an unpaid lapse', () => {
+describe('a checkout carrying a start date after an unpaid lapse', () => {
   it.each(plannedStartCases)(
     '$role',
     ({ history, facts, paidAt, startsAt, expectedStart, expectedEnd }) => {
