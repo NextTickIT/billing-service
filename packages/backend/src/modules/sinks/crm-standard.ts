@@ -195,13 +195,17 @@ const Refunded = Schema.Struct({
   source: opt(Text),
   orderReference: opt(Text),
   reason: opt(Text),
+  periodEnd: opt(Text),
+  cancelled: opt(Schema.Boolean),
 });
 
 /**
  * Until the CRM checks `payment_refunded` against its catalog, its door judges the name by
  * its registry entry, which requires `amount`, `source`, `order_reference` and
  * `original_event_id`; a refund the registry rejects is refused outright. So those ride
- * along as extra keys, which the catalog lets pass.
+ * along as extra keys, which the catalog lets pass. `subscription_id` is the payment;
+ * `period_end` and `cancelled` are that payment as the refund left it (docs/35), absent
+ * when the refund moved nothing and on refunds stored before billing reported them.
  */
 const paymentRefunded = (
   event: StoredEvent,
@@ -218,6 +222,9 @@ const paymentRefunded = (
     amount: p.amount,
     order_reference: p.orderReference,
     original_event_id: p.originalEventId,
+    subscription_id: event.aggregateId,
+    period_end: p.periodEnd,
+    cancelled: p.cancelled,
   },
 });
 

@@ -301,6 +301,11 @@ const BUYER_ROWS = `SELECT string_agg(status || ' ' || to_char("currentPeriodSta
 /** Which order's extension bought each payment's current end ('none' when none did). */
 const CURRENT_ORDER = `SELECT string_agg(coalesce(x."orderRef", 'none'), ' | ' ORDER BY p."createdAt", p.id) FROM payments p LEFT JOIN payment_extensions x ON x.id = p."currentExtensionId" WHERE p."externalUserId" = '${BUYER}'`;
 
+/** What `payment_refunded` for `orderReference` reports: the payment's end (UTC day) and
+ * whether a cancel is pending, as the refund left it; `none` when it reports neither. */
+const REFUND_REPORTED = (orderReference: string) =>
+  `SELECT coalesce(left(payload->>'periodEnd', 10), 'none') || ' ' || coalesce(payload->>'cancelled', 'none') FROM domain_events WHERE id = 'evt_refund:${orderReference}'`;
+
 const SET_STATUS = (status: number) =>
   `UPDATE payments SET status = ${String(status)} WHERE "externalUserId" = '${BUYER}'`;
 
@@ -511,6 +516,11 @@ const refundDateScenarios: readonly EffectScenario[] = [
             `${CANCELLED} 2026-11-20..2026-11-25 next 2026-11-25 refunded`,
             'nothing paid remains: cancelled from the refund, the period refunded',
           ],
+          [
+            REFUND_REPORTED('chk_a'),
+            '2026-11-25 true',
+            'the refund reports the end at the refund and the cancel',
+          ],
         ]);
 
         await run(paidOn('chk_b', '2026-11-27'));
@@ -589,6 +599,11 @@ const refundDateScenarios: readonly EffectScenario[] = [
           ],
           [BUYER_CANCELS, '2026-11-25', 'cancelled from the refund'],
           [CURRENT_ORDER, 'chk_a', "chk_a's extension is current again"],
+          [
+            REFUND_REPORTED('chk_b'),
+            '2026-12-23 true',
+            'the refund reports the restored end and the cancel',
+          ],
         ]);
       }),
   },

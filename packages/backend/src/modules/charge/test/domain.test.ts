@@ -263,6 +263,7 @@ const revertWrites = {
     currentEnd: at,
     lapsed: true,
     refunded: true,
+    cancelRequestedAt: period.cancelRequestedAt ?? at,
     target: { ...period.target, currentExtensionId: null },
   }),
 };
@@ -287,19 +288,22 @@ const fakeRefundRevertOps = (
       ),
     ),
   applyRefundRevert: (paymentId, revert) =>
-    Effect.sync(() => {
-      const period = rows.paymentPeriods.get(paymentId);
-      if (period === undefined) {
-        return;
-      }
-      rows.paymentPeriods.set(
-        paymentId,
-        revert.kind === 'legacy'
-          ? revertWrites.legacy(period, revert.at)
-          : revert.kind === 'restore'
-            ? revertWrites.restore(period, revert)
-            : revertWrites.lapse(period, revert.at),
-      );
+    Option.match(Option.fromNullable(rows.paymentPeriods.get(paymentId)), {
+      onNone: () => Effect.dieMessage('expected a RETURNING row'),
+      onSome: (period) =>
+        Effect.sync(() => {
+          const written: FakePaymentPeriod =
+            revert.kind === 'legacy'
+              ? revertWrites.legacy(period, revert.at)
+              : revert.kind === 'restore'
+                ? revertWrites.restore(period, revert)
+                : revertWrites.lapse(period, revert.at);
+          rows.paymentPeriods.set(paymentId, written);
+          return {
+            periodEnd: written.currentEnd,
+            cancelled: written.cancelRequestedAt !== null,
+          };
+        }),
     }),
 });
 
@@ -2084,6 +2088,78 @@ describe('a refund takes back the time its money bought', () => {
           currentEnd: day('2026-10-04'),
           lapsed: false,
         });
+      }),
+  );
+});
+
+const reportedRevertCases = [
+  {
+    role: 'back to the end before the refunded extension',
+    period: paymentPeriod(),
+    expectedPeriodEnd: '2026-09-20T00:00:00.000Z',
+  },
+  {
+    role: 'lapsed at the refund moment',
+    period: paymentPeriod({ target: refundTarget({ endBefore: null }) }),
+    expectedPeriodEnd: refundCharge('x').occurredAt.toISOString(),
+  },
+  {
+    role: 'an order from before extensions: the end kept',
+    period: paymentPeriod({
+      orderRef: 'ref-other',
+      target: refundTarget({ currentExtensionId: null, legacyCurrent: true }),
+    }),
+    expectedPeriodEnd: '2026-10-04T00:00:00.000Z',
+  },
+  {
+    role: 'after a deferral: the deferred days on top of the end before it',
+    period: paymentPeriod({ currentEnd: day('2026-10-07') }),
+    expectedPeriodEnd: '2026-09-23T00:00:00.000Z',
+  },
+];
+
+describe('payment_refunded reports the payment as the refund left it', () => {
+  it.effect.each(reportedRevertCases)(
+    '$role, cancelled',
+    ({ period, expectedPeriodEnd }) =>
+      Effect.gen(function* () {
+        const fake = makeFakeRepo();
+        fake.paymentPeriods.set('pay_1', period);
+        const { pub, deps } = refundDeps(fake);
+        yield* settleOriginal(fake, buyerPaid);
+
+        yield* handleChargeEvent(deps)(
+          encoded(refundCharge('w4pcb:ref-1|Refunded')),
+        );
+
+        expect(refundsOf(pub.events)[0]?.payload).toMatchObject({
+          periodEnd: expectedPeriodEnd,
+          cancelled: true,
+        });
+      }),
+  );
+
+  it.effect(
+    'a refund that took nothing back reports no period end and no cancel',
+    () =>
+      Effect.gen(function* () {
+        const fake = makeFakeRepo();
+        fake.paymentPeriods.set(
+          'pay_1',
+          paymentPeriod({
+            target: refundTarget({ currentExtensionId: 'ext-3' }),
+          }),
+        );
+        const { pub, deps } = refundDeps(fake);
+        yield* settleOriginal(fake, buyerPaid);
+
+        yield* handleChargeEvent(deps)(
+          encoded(refundCharge('w4pcb:ref-1|Refunded')),
+        );
+
+        const payload = refundsOf(pub.events)[0]?.payload;
+        expect(payload).not.toHaveProperty('periodEnd');
+        expect(payload).not.toHaveProperty('cancelled');
       }),
   );
 });

@@ -75,6 +75,13 @@ export interface AuditEntry {
  * finish); `insertPayment`/`upsertQuarantine` are idempotent too, so the whole
  * handler is safe to replay. Same `(sql) => (input)` shape as the other repos.
  */
+/** The payment as a refund revert left it: the end it now runs to and whether a cancel is
+ * pending (`payment_refunded` reports both, docs/35). */
+export interface RevertedPeriod {
+  readonly periodEnd: Date;
+  readonly cancelled: boolean;
+}
+
 export interface ChargeRepo {
   readonly transaction: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
@@ -171,12 +178,12 @@ export interface ChargeRepo {
    * cancel is requested at the refund moment (the scheduler lapses it at that end instead
    * of charging, as after an explicit cancel). `lapse`: the
    * payment is cancelled, ending (and never charged again) at the refund moment, its
-   * period refunded.
+   * period refunded. Returns the payment as the revert left it.
    */
   readonly applyRefundRevert: (
     paymentId: string,
     revert: Exclude<RefundRevert, { readonly kind: 'none' }>,
-  ) => Effect.Effect<void, SqlError.SqlError>;
+  ) => Effect.Effect<RevertedPeriod, SqlError.SqlError>;
   /**
    * Close a refund charge's quarantine row, if it has one, because the refund was
    * attributed to its original. No payment is bound: that is `resolveQuarantine`.
@@ -391,44 +398,58 @@ const lockRefundTarget =
       Effect.map((rows) => Option.fromNullable(rows[0])),
     );
 
+const REVERTED = `"currentPeriodEnd" AS "periodEnd",
+  "cancelRequestedAt" IS NOT NULL AS cancelled`;
+
+const revertWrite = (
+  sql: SqlClient.SqlClient,
+  paymentId: string,
+  revert: Exclude<RefundRevert, { readonly kind: 'none' }>,
+) => {
+  switch (revert.kind) {
+    case 'legacy':
+      return sql<RevertedPeriod>`
+        UPDATE payments
+        SET "periodRefunded" = true,
+            "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
+            "updatedAt" = now()
+        WHERE id = ${paymentId}
+        RETURNING ${sql.unsafe(REVERTED)}
+      `;
+    case 'restore':
+      return sql<RevertedPeriod>`
+        UPDATE payments
+        SET "currentPeriodEnd" = ${revert.end}, "nextPaymentDate" = ${revert.end},
+            "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.end}),
+            "currentExtensionId" = ${revert.currentExtensionId},
+            "cancelRequestedAt" = ${revert.at},
+            "updatedAt" = now()
+        WHERE id = ${paymentId}
+        RETURNING ${sql.unsafe(REVERTED)}
+      `;
+    case 'lapse':
+      return sql<RevertedPeriod>`
+        UPDATE payments
+        SET status = ${PaymentStatus.Cancelled},
+            "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
+            "currentPeriodEnd" = ${revert.at}, "nextPaymentDate" = ${revert.at},
+            "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.at}),
+            "currentExtensionId" = NULL, "periodRefunded" = true,
+            "updatedAt" = now()
+        WHERE id = ${paymentId}
+        RETURNING ${sql.unsafe(REVERTED)}
+      `;
+  }
+};
+
+// The row is locked by `lockRefundTarget`, so the UPDATE always returns it.
 const applyRefundRevert =
   (sql: SqlClient.SqlClient) =>
   (
     paymentId: string,
     revert: Exclude<RefundRevert, { readonly kind: 'none' }>,
-  ) => {
-    switch (revert.kind) {
-      case 'legacy':
-        return sql`
-          UPDATE payments
-          SET "periodRefunded" = true,
-              "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
-              "updatedAt" = now()
-          WHERE id = ${paymentId}
-        `.pipe(Effect.asVoid);
-      case 'restore':
-        return sql`
-          UPDATE payments
-          SET "currentPeriodEnd" = ${revert.end}, "nextPaymentDate" = ${revert.end},
-              "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.end}),
-              "currentExtensionId" = ${revert.currentExtensionId},
-              "cancelRequestedAt" = ${revert.at},
-              "updatedAt" = now()
-          WHERE id = ${paymentId}
-        `.pipe(Effect.asVoid);
-      case 'lapse':
-        return sql`
-          UPDATE payments
-          SET status = ${PaymentStatus.Cancelled},
-              "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
-              "currentPeriodEnd" = ${revert.at}, "nextPaymentDate" = ${revert.at},
-              "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.at}),
-              "currentExtensionId" = NULL, "periodRefunded" = true,
-              "updatedAt" = now()
-          WHERE id = ${paymentId}
-        `.pipe(Effect.asVoid);
-    }
-  };
+  ): Effect.Effect<RevertedPeriod, SqlError.SqlError> =>
+    revertWrite(sql, paymentId, revert).pipe(Effect.flatMap(requireRow));
 
 const eventStored = (sql: SqlClient.SqlClient) => (id: string) =>
   sql<{ readonly found: boolean }>`

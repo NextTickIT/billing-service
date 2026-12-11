@@ -71,6 +71,8 @@ payload:
   orderReference:    the reversed order (chk_… / sub_…)
   originalEventId:   evt_<original idemKey>:succeeded, the reversed success event
   reason:            the provider's reason or reasonCode, as a string; absent when it gave none
+  periodEnd:         ISO; the payment's end as the refund left it (docs/35); absent when it moved nothing
+  cancelled:         boolean; a cancel pending after the refund; absent when it moved nothing
 ```
 
 The shape is `PaymentRefundedEvent` in `shared/src/schemas/event.ts`; the builder is
@@ -101,6 +103,9 @@ into the payload):
     "source": "wayforpay_callback",
     "order_reference": "chk_1",
     "original_event_id": "evt_w4pcb:chk_1|Approved:succeeded",
+    "subscription_id": "pay_1",
+    "period_end": "2026-09-20T00:00:00.000Z",
+    "cancelled": true,
     "aggregate_id": "pay_1",
     "correlation_id": "w4pcb:chk_1|Refunded"
   }

@@ -161,6 +161,7 @@ const NOT_RENDERED: ReadonlyMap<string, string> = new Map([
   ['externalRef', 'provider order reference'],
   ['orderReference', 'the refunded provider order reference'],
   ['originalEventId', 'opaque id of the refunded success event'],
+  ['cancelled', 'whether a refund left a cancel pending, branched on'],
   [
     'checkoutSessionId',
     'opaque id of the checkout session that settled the charge',

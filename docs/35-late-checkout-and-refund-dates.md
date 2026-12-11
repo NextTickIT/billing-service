@@ -122,6 +122,54 @@ is refunded: billing puts sub-1 back at E, cancelled (or lapses it at the refund
 is not after it) and leaves sub-2 at 20 Dec; the CRM's max(E, 20 Dec) is the later of
 those two billing dates.
 
+### What `payment_refunded` reports (CRM contract)
+
+Billing posts the payment as the refund left it, so the CRM reads billing's dates instead
+of mirroring the extensions. On the CRM wire (`sinks/crm-standard.ts`), next to the keys
+it already carries:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `subscription_id` | string | the payment the refunded charge was fixed to (`aggregateId`); always present |
+| `period_end` | string, ISO-8601 UTC | the payment's `currentPeriodEnd` after the revert: the restored end, the refund moment when it lapsed, or the unchanged end of a pre-0031 order |
+| `cancelled` | boolean | whether a cancel is pending after the revert; `true` for every revert, since a refund means a cancel |
+
+`period_end` and `cancelled` are absent when the refund moved nothing: an older order,
+one a newer payment stacked on, a repeated copy, or a refund stored before billing
+reported them. The CRM keeps the contact's dates as they are then. The stored domain
+event carries the same facts in camelCase (`periodEnd`, `cancelled`). The values come
+from the revert UPDATE's `RETURNING`, not from a second read.
+
+### Pre-0031 refunds still live (OPERATOR, not run)
+
+Before 0031 a refund changed no dates and set no cancel. A payment whose current period
+was refunded then is still live and will be charged at its end. Fixing these rows is a
+prod data change, so it is for OPERATOR. The count below is a dry run and has not been
+run against prod. After 0031 is deployed (its backfill sets `periodRefunded`):
+
+```sql
+SELECT count(*) FROM payments
+WHERE "periodRefunded" AND recurring
+  AND status IN (0, 1)            -- Active, PastDue
+  AND "cancelRequestedAt" IS NULL;
+```
+
+Before the deploy, the same set is the migration's backfill condition:
+
+```sql
+SELECT count(*) FROM payments p
+WHERE p.recurring AND p.status IN (0, 1) AND p."cancelRequestedAt" IS NULL
+  AND NOT (p."firstCharge" = 'card_check' AND p."firstMoneyAt" IS NULL)
+  AND (SELECT s.id FROM domain_events s
+       WHERE s."aggregateId" = p.id::text
+         AND s.name IN ('initial_payment_succeeded', 'recurring_payment_succeeded',
+                        'one_time_purchase_succeeded')
+         AND s.payload->>'periodEnd' IS NOT NULL
+       ORDER BY s."createdAt" DESC, s.id DESC LIMIT 1)
+      IN (SELECT x.payload->>'originalEventId' FROM domain_events x
+          WHERE x.name = 'payment_refunded' AND x."aggregateId" = p.id::text);
+```
+
 ## Proof on Postgres
 
 `src/modules/charge/test/refund.e2e.ts`, the `refund dates:` scenarios (`npm run test:e2e`,
@@ -130,6 +178,7 @@ Docker): the extension writes, the locked refund target, the revert UPDATEs and
 checkout, a refunded early renewal cancelled and lapsed uncharged at the restored end
 then resumed by a checkout, a refund of a payment that resumed a cancelled one, a refund
 copy after a newer payment, a repurchase after a whole refund, a pre-0031 order
-(cancelled, then a payment and its refund lapse it), a refund after a deferral, and a
+(cancelled, then a payment and its refund lapse it), a refund after a deferral, what
+`payment_refunded` reports (restored end or refund moment, and the cancel), and a
 renewal at P + 14 d. `test/e2e/card-check-charge.e2e.ts` proves the verify refund leaves
 the card-checked payment untouched.

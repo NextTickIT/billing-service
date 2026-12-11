@@ -41,6 +41,7 @@ import {
   makeChargeRepo,
   type ChargeRepo,
   type QuarantinedRefund,
+  type RevertedPeriod,
   type SettledOriginal,
 } from '@/modules/charge/data-access.js';
 import { Outbox } from '@/modules/outbox/domain.js';
@@ -445,12 +446,16 @@ export type RefundableOriginal = SettledOriginal & {
 /**
  * payment_refunded — the provider returned money for a settled order (docs/34). The user
  * and the payment are the reversed charge's fixation. The event itself changes nothing;
- * `revertRefundedPeriod` takes the time back before it is published (docs/35).
- * `amount` is the magnitude the provider reported on the refund row.
+ * `revertRefundedPeriod` takes the time back before it is published (docs/35), and
+ * `reverted` is the payment as that left it — `periodEnd` and `cancelled` — so the CRM
+ * reads billing's dates instead of mirroring the extensions. None when the refund moved
+ * nothing: both keys are then absent. `amount` is the magnitude the provider reported on
+ * the refund row.
  */
 export const paymentRefunded = (
   event: Charge,
   original: RefundableOriginal,
+  reverted: Option.Option<RevertedPeriod> = Option.none(),
 ): PaymentRefundedEvent => ({
   id: refundEventId(event.externalRef),
   name: 'payment_refunded',
@@ -465,6 +470,13 @@ export const paymentRefunded = (
     orderReference: event.externalRef,
     originalEventId: eventId(original.idemKey, 'succeeded'),
     ...refundReason(event.payload),
+    ...Option.match(reverted, {
+      onNone: () => ({}),
+      onSome: (r) => ({
+        periodEnd: r.periodEnd.toISOString(),
+        cancelled: r.cancelled,
+      }),
+    }),
   },
 });
 
@@ -691,13 +703,13 @@ const recordCardChange = (
  * the payment's row lock, before the refund is published: the payment returns to the end
  * before that order's extension, or lapses at the refund. Decided by which extension is
  * current, so a refund of an older order, or one a newer payment stacked on, changes
- * nothing.
+ * nothing. Returns the payment as the revert left it; None when nothing moved.
  */
 const revertRefundedPeriod = (
   deps: HandleDeps,
   refund: Charge,
   original: RefundableOriginal,
-) =>
+): Effect.Effect<Option.Option<RevertedPeriod>, SqlError.SqlError> =>
   deps.repo
     .lockRefundTarget(
       original.paymentId,
@@ -711,16 +723,15 @@ const revertRefundedPeriod = (
           onSome: (target) => refundRevert(target, refund.occurredAt),
         });
         return revert.kind === 'none'
-          ? Effect.void
-          : deps.repo
-              .applyRefundRevert(original.paymentId, revert)
-              .pipe(
-                Effect.tap(() =>
-                  Effect.logInfo(`REFUND_REVERT ${revert.kind}`).pipe(
-                    Effect.annotateLogs('paymentId', original.paymentId),
-                  ),
+          ? Effect.succeed(Option.none())
+          : deps.repo.applyRefundRevert(original.paymentId, revert).pipe(
+              Effect.tap(() =>
+                Effect.logInfo(`REFUND_REVERT ${revert.kind}`).pipe(
+                  Effect.annotateLogs('paymentId', original.paymentId),
                 ),
-              );
+              ),
+              Effect.map(Option.some),
+            );
       }),
     );
 
@@ -755,10 +766,10 @@ const recordRefund = (
     );
     // A copy of a refund already reported takes nothing back a second time: the
     // payment may have been paid again since.
-    if (!stored) {
-      yield* revertRefundedPeriod(deps, event, refundable);
-    }
-    yield* deps.publish(paymentRefunded(event, refundable));
+    const reverted = stored
+      ? Option.none()
+      : yield* revertRefundedPeriod(deps, event, refundable);
+    yield* deps.publish(paymentRefunded(event, refundable, reverted));
     yield* deps.repo.resolveQuarantineByRefund(incomingId);
     yield* deps.repo.setMatchResult(incomingId, 'matched');
     return stored ? ('duplicate' as const) : ('emitted' as const);
