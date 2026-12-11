@@ -1,4 +1,4 @@
-import { it } from '@effect/vitest';
+import { describe, it } from '@effect/vitest';
 import {
   CheckoutSessionStatus,
   type DomainEvent,
@@ -123,6 +123,16 @@ interface FakeRows {
   readonly resolved: Set<string>;
   /** Event ids the outbox holds; the refund tests' publish writes it. */
   readonly stored: Set<string>;
+  /** The payments a refund may revert, by id: their dates around the refunded success,
+   * and whether a refund lapsed them. */
+  readonly paymentPeriods: Map<string, FakePaymentPeriod>;
+}
+
+interface FakePaymentPeriod {
+  readonly currentEnd: Date;
+  readonly refundedEnd: Date | null;
+  readonly previousEnd: Date | null;
+  readonly lapsed: boolean;
 }
 
 /** The fake's answer to `findSettledOriginal`, ordered as the query is: the order's
@@ -225,6 +235,28 @@ const fakeQuarantineOps = (
     ),
 });
 
+/** The fake's refund revert: the payment dates it holds, moved as the UPDATE moves them —
+ * only while the payment still ends where the facts were read. */
+const fakeRefundRevertOps = (
+  rows: FakeRows,
+): Pick<ChargeRepo, 'refundedPeriodFacts' | 'applyRefundRevert'> => ({
+  refundedPeriodFacts: (paymentId) =>
+    Effect.sync(() => Option.fromNullable(rows.paymentPeriods.get(paymentId))),
+  applyRefundRevert: (paymentId, expectedEnd, revert) =>
+    Effect.sync(() => {
+      const period = rows.paymentPeriods.get(paymentId);
+      if (period?.currentEnd.getTime() !== expectedEnd.getTime()) {
+        return;
+      }
+      rows.paymentPeriods.set(
+        paymentId,
+        revert.kind === 'restore'
+          ? { ...period, currentEnd: revert.end }
+          : { ...period, currentEnd: revert.at, lapsed: true },
+      );
+    }),
+});
+
 const makeFakeRepo = () => {
   const incoming = new Map<string, string>();
   const rows: FakeRows = {
@@ -236,6 +268,7 @@ const makeFakeRepo = () => {
     quarantineStatus: new Map(),
     resolved: new Set(),
     stored: new Set(),
+    paymentPeriods: new Map(),
   };
   const { eventsById, matchResults, payments } = rows;
   let seq = 0;
@@ -277,6 +310,7 @@ const makeFakeRepo = () => {
     listOpenQuarantine: () => Effect.succeed([]),
     getQuarantine: () => Effect.succeed(Option.none()),
     ...fakeQuarantineOps(rows),
+    ...fakeRefundRevertOps(rows),
     insertAudit: () => Effect.void,
     findChargesByPayment: () => Effect.succeed([]),
   };
@@ -1887,6 +1921,85 @@ it.effect(
       expect(fake.matchResults.get(refundId)).toBe('matched');
     }),
 );
+
+const day = (iso: string) => new Date(`${iso}T00:00:00Z`);
+
+const refundRevertCases = [
+  {
+    role: 'an early renewal refunded with days left: back to the old date, still active',
+    period: {
+      currentEnd: day('2026-10-04'),
+      refundedEnd: day('2026-10-04'),
+      previousEnd: day('2026-09-20'),
+      lapsed: false,
+    },
+    expected: { currentEnd: day('2026-09-20'), lapsed: false },
+  },
+  {
+    role: 'the only period refunded: lapsed from the refund moment',
+    period: {
+      currentEnd: day('2026-10-04'),
+      refundedEnd: day('2026-10-04'),
+      previousEnd: null,
+      lapsed: false,
+    },
+    expected: { currentEnd: refundCharge('x').occurredAt, lapsed: true },
+  },
+  {
+    role: 'an older charge refunded under a later extension: unchanged',
+    period: {
+      currentEnd: day('2026-11-01'),
+      refundedEnd: day('2026-10-04'),
+      previousEnd: day('2026-09-20'),
+      lapsed: false,
+    },
+    expected: { currentEnd: day('2026-11-01'), lapsed: false },
+  },
+];
+
+describe('a refund takes back the time its money bought', () => {
+  it.effect.each(refundRevertCases)('$role', ({ period, expected }) =>
+    Effect.gen(function* () {
+      const fake = makeFakeRepo();
+      fake.paymentPeriods.set('pay_1', period);
+      const { pub, deps } = refundDeps(fake);
+      yield* settleOriginal(fake, buyerPaid);
+
+      yield* handleChargeEvent(deps)(
+        encoded(refundCharge('w4pcb:ref-1|Refunded')),
+      );
+
+      expect(fake.paymentPeriods.get('pay_1')).toMatchObject(expected);
+      expect(refundsOf(pub.events)).toHaveLength(1);
+    }),
+  );
+
+  it.effect('a second copy of the same refund takes nothing more back', () =>
+    Effect.gen(function* () {
+      const fake = makeFakeRepo();
+      fake.paymentPeriods.set('pay_1', {
+        currentEnd: day('2026-10-04'),
+        refundedEnd: day('2026-10-04'),
+        previousEnd: day('2026-09-20'),
+        lapsed: false,
+      });
+      const { deps } = refundDeps(fake);
+      yield* settleOriginal(fake, buyerPaid);
+      yield* handleChargeEvent(deps)(
+        encoded(refundCharge('w4pcb:ref-1|Refunded')),
+      );
+
+      yield* handleChargeEvent(deps)(
+        encoded(refundCharge('w4p:ref-1|REFUND|copy')),
+      );
+
+      expect(fake.paymentPeriods.get('pay_1')).toMatchObject({
+        currentEnd: day('2026-09-20'),
+        lapsed: false,
+      });
+    }),
+  );
+});
 
 it.effect(
   'a refund of a settled migration order points at its recurring_payment_succeeded',

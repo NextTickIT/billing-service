@@ -79,7 +79,8 @@ const makeFakeRepo = (existing: Payment | null) => {
     markRenewalFailed: () => Effect.die('unused'),
     findByExternalUser: () =>
       Effect.succeed(existing === null ? [] : [existing]),
-    isCurrentPeriodRefunded: () => Effect.succeed(false),
+    resumeFacts: () =>
+      Effect.succeed({ refunded: false, unpaidCardCheck: false }),
     findByContactName: () => Effect.die('unused'),
     listAll: () => Effect.die('unused'),
     requestCancel: () => Effect.die('unused'),
@@ -343,10 +344,10 @@ it.effect(
       const pastDue: Payment = {
         ...activePayment,
         status: PaymentStatus.PastDue,
-        firstFailureAt: new Date('2026-01-15T00:00:00Z'),
+        firstFailureAt: new Date('2026-01-08T00:00:00Z'),
         retryAttempt: 2,
-        currentPeriodStart: new Date('2025-12-01T00:00:00Z'),
-        currentPeriodEnd: new Date('2026-01-01T00:00:00Z'),
+        currentPeriodStart: new Date('2025-12-08T00:00:00Z'),
+        currentPeriodEnd: new Date('2026-01-08T00:00:00Z'),
       };
       const fake = makeFakeRepo(pastDue);
 
@@ -355,8 +356,8 @@ it.effect(
       expect(result.prolonged).toBe(true);
       // `extend` itself sets Active and resets dunning; the anchors start at the old end.
       expect(fake.getExtended()?.input).toMatchObject({
-        currentPeriodStart: new Date('2026-01-01T00:00:00Z'),
-        currentPeriodEnd: new Date('2026-02-01T00:00:00Z'),
+        currentPeriodStart: new Date('2026-01-08T00:00:00Z'),
+        currentPeriodEnd: new Date('2026-02-08T00:00:00Z'),
       });
     }),
 );

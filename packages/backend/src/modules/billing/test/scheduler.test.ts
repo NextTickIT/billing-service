@@ -149,7 +149,7 @@ const makeSubsMock = (
   insert: die,
   extend: die,
   findByExternalUser: die,
-  isCurrentPeriodRefunded: die,
+  resumeFacts: die,
   findByContactName: die,
   listAll: die,
   requestCancel: die,

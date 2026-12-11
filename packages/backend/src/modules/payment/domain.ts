@@ -178,6 +178,10 @@ export const periodAnchors = (
 const LATE_CHECKOUT_WINDOW_MS =
   (RENEWAL_GRACE_DAYS + RENEWAL_PAST_DUE_DAYS) * 24 * 60 * 60 * 1000;
 
+/** Whether `paidAt` lands before `end` plus grace and past due (quarantine not begun). */
+const beforeQuarantine = (end: Date, paidAt: Date): boolean =>
+  paidAt.getTime() < end.getTime() + LATE_CHECKOUT_WINDOW_MS;
+
 /**
  * The payment a new recurring checkout may resume (OPERATOR 2026-12-11): the payer's
  * newest recurring one, when it is over — its renewal failed unpaid, or it was cancelled
@@ -192,8 +196,7 @@ export const resumableLapse = (
   return previous !== undefined &&
     (previous.status === PaymentStatus.RenewalFailed ||
       previous.status === PaymentStatus.Cancelled) &&
-    paidAt.getTime() <
-      previous.currentPeriodEnd.getTime() + LATE_CHECKOUT_WINDOW_MS
+    beforeQuarantine(previous.currentPeriodEnd, paidAt)
     ? previous
     : undefined;
 };
@@ -201,8 +204,9 @@ export const resumableLapse = (
 /**
  * Where a new recurring checkout starts: the resumable lapse's old end, so a late payer
  * keeps the cadence the CRM counts (paid 17 Dec on a 7 Dec end → next charge 4 Jan, not
- * 14 Jan); null (from the payment) when there is none, or when the period that ended
- * there was refunded — refunded time never resumes.
+ * 14 Jan); null (from the payment) when there is none, when the period that ended there
+ * was refunded (refunded time never resumes), or when that end was only a card check's
+ * promise — the payer was paid elsewhere, billing never took their money.
  */
 const lateCheckoutAnchor = (
   repo: PaymentRepo,
@@ -214,14 +218,89 @@ const lateCheckoutAnchor = (
       lapse === undefined
         ? Effect.succeed(null)
         : repo
-            .isCurrentPeriodRefunded(lapse.id)
+            .resumeFacts(lapse.id)
             .pipe(
-              Effect.map((refunded) =>
-                refunded ? null : lapse.currentPeriodEnd,
+              Effect.map((facts) =>
+                facts.refunded || facts.unpaidCardCheck
+                  ? null
+                  : lapse.currentPeriodEnd,
               ),
             ),
     ),
   );
+
+/**
+ * The anchors of a checkout onto a live row: stacked onto its end, unless the payment
+ * lands once quarantine has begun or the row's current period was refunded — then, as on
+ * a lapsed row, the period counts from the payment (no promo: a live contact never
+ * stacks free time).
+ */
+const liveAnchors = (
+  repo: PaymentRepo,
+  row: Payment,
+  params: ApplyPaymentParams,
+): Effect.Effect<AdvanceAnchor, SqlError.SqlError> => {
+  const fromPayment = (): AdvanceAnchor => {
+    const end = addPeriod(
+      params.paidAt,
+      scalePeriod(params.period, params.cycles ?? 1),
+    );
+    return {
+      currentPeriodStart: params.paidAt,
+      currentPeriodEnd: end,
+      nextPaymentDate: end,
+    };
+  };
+  if (!beforeQuarantine(row.currentPeriodEnd, params.paidAt)) {
+    return Effect.succeed(fromPayment());
+  }
+  return repo
+    .resumeFacts(row.id)
+    .pipe(
+      Effect.map((facts) =>
+        facts.refunded
+          ? fromPayment()
+          : stackAnchors(row, params.period, params.paidAt, params.cycles),
+      ),
+    );
+};
+
+/** What a refund does to the payment it reverses (`refundRevert`). */
+export type RefundRevert =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'restore'; readonly end: Date }
+  | { readonly kind: 'lapse'; readonly at: Date };
+
+/** The payment's dates around a refunded success (`ChargeRepo.refundedPeriodFacts`). */
+export interface RefundedPeriodFacts {
+  /** The payment's paid-through end now. */
+  readonly currentEnd: Date;
+  /** The end the refunded success reported; null when it reported no window. */
+  readonly refundedEnd: Date | null;
+  /** The end the payment had before that success; null when it was the first. */
+  readonly previousEnd: Date | null;
+}
+
+/**
+ * A refund takes back the extension its money bought (OPERATOR 2026-12-11): when the
+ * refunded success is the payment's latest extension, the payment returns to the end it
+ * had before it, and the next charge falls there. When nothing paid remains at the refund
+ * moment (no earlier end, or that end is not after it), the payment lapses at the refund.
+ * A refund of an older charge, with a later extension on top, changes nothing: its slice
+ * is not at the end, and taking it out of the middle is not decided.
+ */
+export const refundRevert = (
+  facts: RefundedPeriodFacts,
+  refundAt: Date,
+): RefundRevert => {
+  if (facts.refundedEnd?.getTime() !== facts.currentEnd.getTime()) {
+    return { kind: 'none' };
+  }
+  return facts.previousEnd !== null &&
+    facts.previousEnd.getTime() > refundAt.getTime()
+    ? { kind: 'restore', end: facts.previousEnd }
+    : { kind: 'lapse', at: refundAt };
+};
 
 /** Insert a fresh Payment. A one-time payment stores no reusable token (it is never
  * charged again) and is `recurring: false`, so the scheduler — which only selects
@@ -427,12 +506,7 @@ const applyOnce = (
       }
       // The promo is dropped here: a live contact paying a promo link stacks the paid
       // period only, never free time.
-      const stacked = stackAnchors(
-        row,
-        params.period,
-        params.paidAt,
-        params.cycles,
-      );
+      const stacked = yield* liveAnchors(repo, row, params);
       const terms = {
         amount: params.renewal?.amount ?? params.amount,
         ...tokenRule(params.source, params.recurringTokenRef, row),

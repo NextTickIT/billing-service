@@ -57,6 +57,17 @@ export interface AdvanceAnchor {
  * other repos; columns are the shared field names verbatim. `extend`/`advanceAfter
  * Success` reset the retry state (a good payment restores standing).
  */
+/**
+ * Why a checkout may not resume a payment's end (OPERATOR 2026-12-11). `refunded`: the
+ * period ending there was refunded, so that time never resumes. `unpaidCardCheck`: a card
+ * check created the payment and it never took money — its end was the date the payer was
+ * paid elsewhere until, not time billing sold.
+ */
+export interface ResumeFacts {
+  readonly refunded: boolean;
+  readonly unpaidCardCheck: boolean;
+}
+
 export interface PaymentRepo {
   /** Run `effect` in one transaction; nested calls become savepoints. */
   readonly transaction: <A, E, R>(
@@ -147,13 +158,12 @@ export interface PaymentRepo {
     externalUserId: string,
   ) => Effect.Effect<readonly Payment[], SqlError.SqlError>;
   /**
-   * Whether the money of the period ending at the payment's `currentPeriodEnd` went back:
-   * a `payment_refunded` on it whose reversed success reported that end. A lapsed
-   * subscription whose last period was refunded never resumes from it.
+   * What decides whether a checkout may resume the payment's `currentPeriodEnd`. See
+   * `ResumeFacts`.
    */
-  readonly isCurrentPeriodRefunded: (
+  readonly resumeFacts: (
     id: string,
-  ) => Effect.Effect<boolean, SqlError.SqlError>;
+  ) => Effect.Effect<ResumeFacts, SqlError.SqlError>;
   /** Payments whose cached contact name/username/email/phone matches the query
    * (case-insensitive substring) — the operator's search-by-name. */
   readonly findByContactName: (
@@ -408,18 +418,30 @@ const findByExternalUser =
       ORDER BY "createdAt" DESC
     `;
 
-const isCurrentPeriodRefunded = (sql: SqlClient.SqlClient) => (id: string) =>
-  sql<{ readonly refunded: boolean }>`
-    SELECT EXISTS (
-      SELECT 1
-      FROM payments p
-      JOIN domain_events r
-        ON r.name = 'payment_refunded' AND r."aggregateId" = p.id::text
-      JOIN domain_events s ON s.id = r.payload->>'originalEventId'
-      WHERE p.id::text = ${id}
-        AND (s.payload->>'periodEnd')::timestamptz = p."currentPeriodEnd"
-    ) AS refunded
-  `.pipe(Effect.map((rows) => rows[0]?.refunded === true));
+// `refunded`: the success that bought the period ending at `currentPeriodEnd` was
+// refunded (a payment from before refunds moved the dates), or a refund lapsed the payment
+// at that very instant (`ChargeRepo.applyRefundRevert` sets the end to the refund's
+// `occurredAt`). The `payment_refunded` rows are found by the partial index of 0031.
+const resumeFacts = (sql: SqlClient.SqlClient) => (id: string) =>
+  sql<ResumeFacts>`
+    SELECT
+      EXISTS (
+        SELECT 1
+        FROM domain_events r
+        LEFT JOIN domain_events s ON s.id = r.payload->>'originalEventId'
+        WHERE r.name = 'payment_refunded' AND r."aggregateId" = p.id::text
+          AND ((s.payload->>'periodEnd')::timestamptz = p."currentPeriodEnd"
+               OR r."occurredAt" = p."currentPeriodEnd")
+      ) AS refunded,
+      (p."firstCharge" = 'card_check' AND p."firstMoneyAt" IS NULL)
+        AS "unpaidCardCheck"
+    FROM payments p
+    WHERE p.id = ${id}
+  `.pipe(
+    Effect.map(
+      (rows) => rows[0] ?? { refunded: false, unpaidCardCheck: false },
+    ),
+  );
 
 const findByContactName = (sql: SqlClient.SqlClient) => (query: string) => {
   const like = `%${query}%`;
@@ -779,7 +801,7 @@ export const makePaymentRepo = (sql: SqlClient.SqlClient): PaymentRepo => ({
   findActiveRecurringByExternalUser: findActiveRecurringByExternalUser(sql),
   findUpcomingForNotice: findUpcomingForNotice(sql),
   findById: findById(sql),
-  isCurrentPeriodRefunded: isCurrentPeriodRefunded(sql),
+  resumeFacts: resumeFacts(sql),
   lockById: lockById(sql),
   findDue: findDue(sql),
   insert: insert(sql),
