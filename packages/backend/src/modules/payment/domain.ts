@@ -67,8 +67,10 @@ export interface ApplyPaymentParams {
    */
   readonly metadata?: Record<string, unknown> | null | undefined;
   /**
-   * When a subscription this charge CREATES begins, if later than `paidAt` (the checkout's
-   * `startsAt`). Null, absent or earlier than `paidAt` anchors at `paidAt`. A charge that
+   * The checkout's `startsAt`, the payer's legacy paid-until. A subscription this charge
+   * CREATES begins there if later than `paidAt`; null, absent or earlier anchors at
+   * `paidAt`. Exception: a charge that resumes a lapsed row (`lateCheckoutAnchor`) begins
+   * at the later of that row's old end and `startsAt`, past or future. A charge that
    * stacks onto a live row ignores it: stacking already starts from the row's own end.
    */
   readonly startsAt?: Date | null | undefined;
@@ -139,10 +141,11 @@ const paidLength = (params: ApplyPaymentParams): string =>
   scalePeriod(params.period, params.cycles ?? 1);
 
 /**
- * Where a paid period starts: the payment, or the resumed old end (`lateCheckoutAnchor`),
- * moved to a future `startsAt` (the payer's legacy paid-until) when that is later, so paid
- * time is never cut (OPERATOR 2026-12-11). A `startsAt` already past (a late settlement)
- * never backdates the period.
+ * Where a paid period starts (`startsAt` is the payer's legacy paid-until; OPERATOR
+ * 2026-12-11, M5). Resumed (`lateCheckoutAnchor` found an old end P): the later of P and
+ * `startsAt`, past or future, so paid time is never cut. Not resumed: a future `startsAt`
+ * beats the payment; one already past (a late settlement) is ignored and the period
+ * starts at the payment.
  */
 const periodStart = (
   params: ApplyPaymentParams,

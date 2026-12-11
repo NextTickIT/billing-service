@@ -30,9 +30,8 @@ created later and closed early (a campaign purchase cancelled for an offer) neve
 it. When ends tie, a row that took money outranks an unpaid card check, so a card check's
 promise never hides the paid row (both end 7 Dec, paid 17 Dec → 7 Dec..4 Jan).
 
-A future `startsAt` is a planned first start, not a late payment: the CRM's WayForPay
-migration sets it to the payer's legacy paid-until, and it is the only caller that sets
-one. Before P + 14 d the period starts at the later of the resumed P and `startsAt`,
+`startsAt` is the payer's legacy paid-until: the CRM's WayForPay migration sets it, and
+it is the only caller that sets one. Before P + 14 d the period starts at the later of the resumed P and `startsAt`,
 past or future: `startsAt` is the payer's legacy paid-until, and paid time is never cut
 (P28D: P = 7 Dec, paid 17 Dec, `startsAt` 25 Dec → 25 Dec..22 Jan; P = 7 Dec, paid 17 Dec,
 `startsAt` 10 Dec → 10 Dec..7 Jan; P = 20 Dec, paid 10 Dec, `startsAt` 15 Dec →
