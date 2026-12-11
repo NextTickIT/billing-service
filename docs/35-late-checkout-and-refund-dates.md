@@ -51,8 +51,8 @@ migration sets it to the payer's legacy paid-until, and it is the only caller th
 one. Before P + 14 d the period starts at the later of the resumed P and the planned
 start, so paid time is never cut (P = 7 Dec, paid 17 Dec, `startsAt` 25 Dec, P28D →
 25 Dec..22 Jan; P = 20 Dec, paid 10 Dec, `startsAt` 15 Dec → 20 Dec..17 Jan). At or after
-P + 14 d nothing is resumed and the planned start stands (paid 21 Dec, `startsAt` 25 Dec →
-25 Dec..22 Jan).
+P + 14 d nothing is resumed and the planned start stands (P = 7 Dec, paid 21 Dec,
+`startsAt` 25 Dec → 25 Dec..22 Jan).
 The general checkout API still accepts a future `startsAt` from any caller: that only the
 migration sets one is a fact about today's callers, and nothing enforces it.
 
