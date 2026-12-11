@@ -317,7 +317,7 @@ describe('a checkout after an unpaid lapse', () => {
     expect(result.periodEnd).toEqual(at('2027-01-11T00:00:00.000Z'));
   });
 
-  it('a start date already past when the payment lands does not move a resumed checkout', () => {
+  it('a resumed checkout starts at the legacy paid-until when it is later than the old paid-until, even if already past', () => {
     const { repo } = repoWith([makePayment()]);
 
     const result = Effect.runSync(
@@ -327,8 +327,8 @@ describe('a checkout after an unpaid lapse', () => {
       }),
     );
 
-    expect(result.periodStart).toEqual(previousEnd);
-    expect(result.periodEnd).toEqual(at('2027-01-04T00:00:00.000Z'));
+    expect(result.periodStart).toEqual(at('2026-12-10T00:00:00.000Z'));
+    expect(result.periodEnd).toEqual(at('2027-01-07T00:00:00.000Z'));
   });
 
   it('a one-time checkout in past due still counts from the payment', () => {
@@ -404,12 +404,20 @@ const plannedStartCases: {
     expectedEnd: '2027-01-22T00:00:00.000Z',
   },
   {
-    role: 'before quarantine, a start date equal to the payment moment is not planned: resumes the old paid-until',
+    role: 'before quarantine, a legacy paid-until equal to the payment moment and later than the old paid-until starts there',
     history: [makePayment()],
     paidAt: '2026-12-17T09:00:00.000Z',
     startsAt: '2026-12-17T09:00:00.000Z',
-    expectedStart: '2026-12-07T00:00:00.000Z',
-    expectedEnd: '2027-01-04T00:00:00.000Z',
+    expectedStart: '2026-12-17T09:00:00.000Z',
+    expectedEnd: '2027-01-14T09:00:00.000Z',
+  },
+  {
+    role: 'in quarantine a start date already past is ignored: counts from the payment',
+    history: [makePayment()],
+    paidAt: '2026-12-21T00:00:00.000Z',
+    startsAt: '2026-12-15T00:00:00.000Z',
+    expectedStart: '2026-12-21T00:00:00.000Z',
+    expectedEnd: '2027-01-18T00:00:00.000Z',
   },
   {
     role: 'in quarantine the planned start stands',

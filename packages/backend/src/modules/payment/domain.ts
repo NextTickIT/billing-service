@@ -148,12 +148,17 @@ const periodStart = (
   params: ApplyPaymentParams,
   resumeFrom: Date | null,
 ): Date => {
-  const base = resumeFrom ?? params.paidAt;
-  return params.startsAt != null &&
-    params.startsAt.getTime() > params.paidAt.getTime() &&
-    params.startsAt.getTime() > base.getTime()
-    ? params.startsAt
-    : base;
+  const startsAt = params.startsAt ?? null;
+  if (resumeFrom !== null) {
+    // Resumed: `startsAt` is the payer's legacy paid-until, past or future; the later of
+    // it and the old end wins, so paid time is never cut (OPERATOR 2026-12-11, M5).
+    return startsAt !== null && startsAt.getTime() > resumeFrom.getTime()
+      ? startsAt
+      : resumeFrom;
+  }
+  return startsAt !== null && startsAt.getTime() > params.paidAt.getTime()
+    ? startsAt
+    : params.paidAt;
 };
 
 export const periodAnchors = (
