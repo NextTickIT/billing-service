@@ -1,4 +1,4 @@
-# 35 — Late payments: where the paid-through date goes
+# 35 — Late payments and refunds: where the paid-through date goes
 
 OPERATOR decisions of 2026-12-11. P is a payment's paid-through end (`currentPeriodEnd`).
 The CRM takes billing's `period_end` / `next_payment_date` as the truth for these cases,
@@ -11,14 +11,29 @@ CRM change that relies on it.
 Quarantine starts at P + 14 days. These are calendar windows after P, not the `PastDue`
 status (the 0/1/3/5/7 retry ladder).
 
+## Which order bought the end (`payment_extensions`, migration 0031)
+
+Every order whose money moves a payment's end records one `payment_extensions` row: the
+order reference, the end before it (`endBefore`: NULL for the order that created the
+payment, except a fresh payment that resumed a lapsed one records that payment's end P),
+the end after it, and the extension that was current before it. The payment
+points at the one that bought its current end (`payments."currentExtensionId"`).
+Writers: a checkout that creates or stacks (`createOrExtend`), a renewal and an arrears
+card change (`advanceLocked`). A card check bought nothing and records nothing.
+
+`payments."periodRefunded"`: a refund took back the money behind the current end. New
+money clears it.
+
 ## A recurring checkout (`payment/domain.ts` `applyOnce`)
 
 | The payer's newest recurring payment | Paid | The new period starts |
 |---|---|---|
-| live (Active/PastDue) | before P + 14 d | at P (stacked) |
-| live | at or after P + 14 d | at the payment |
+| live (Active/PastDue), current period not refunded | before P + 14 d | at P (stacked) |
+| live, paid at or after P + 14 d | — | at the payment |
+| live, `periodRefunded` (marked by migration 0031 or a pre-0031 order's refund) | — | at the payment |
 | renewal failed, or cancelled (the cancel counts as withdrawn) | before P + 14 d | at P, as a fresh row; the session's `startsAt` does not move it |
-| same | at or after P + 14 d | at the payment |
+| same, at or after P + 14 d | — | at the payment |
+| same, but `periodRefunded` (its time was refunded, or a refund lapsed it) | — | at the payment |
 | same, but a card check created it and it never took money (P was the date the payer was paid elsewhere until) | — | at the payment |
 | none, or only one-time payments | — | at the payment |
 
@@ -27,12 +42,56 @@ a pending cancel still stacks at P. Promo days and cycles apply on top of the st
 
 ## A renewal or arrears card change (`advanceLocked`)
 
-The same rule: stacked on P before P + 14 d; counted from the charge at or after it
-(P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan). Either way the credit withdraws
-a pending cancel, as a checkout does (`advanceAfterSuccess` clears `cancelRequestedAt`).
+The same rule: stacked on P before P + 14 d; counted from the charge at or after it, or
+when `periodRefunded` (P = 7 Dec, a 28-day renewal credited 21 Dec → 18 Jan). Either way
+the credit withdraws a pending cancel, as a checkout does (`advanceAfterSuccess` clears
+`cancelRequestedAt`).
 
-## Refunds
+## A refund (`charge/domain.ts` `revertRefundedPeriod`)
 
-A refund does not change any payment's dates here; it behaves as before this change. So
-a payment whose last period was refunded is still resumed at P by a checkout before
-P + 14 d. What a refund takes back is a separate change.
+A refund takes back the extension its order bought, under the payment's row lock, before
+`payment_refunded` is published. Decided by which extension is current, never by
+comparing dates:
+
+| The refunded order | The end before it | Result |
+|---|---|---|
+| bought the current end | after the refund moment | the end and the next charge date go back to it, its extension is current again, and the payment is cancelled from the refund moment (`cancelRequestedAt`), whether or not it was cancelled before |
+| bought the current end | none (it created the payment), or not after the refund moment | the payment is cancelled, ending (and never charged) at the refund moment; `periodRefunded` |
+| bought an earlier end (a newer order stacked on it, or a refund already lapsed the payment) | — | nothing changes (taking a slice out of the middle is not decided) |
+| is from before 0031 and bought the current end (its success is the payment's latest with a window) | — | the dates stay; `periodRefunded` |
+| is from before 0031 and did not | — | nothing changes |
+
+A refund means a cancel (OPERATOR 2026-12-11). After a restore, access lasts until the
+restored end; the scheduler never charges there: as after an explicit cancel, it lapses
+the payment instead (status Cancelled). A checkout before that end + 14 d resumes from it
+and withdraws the cancel, as for any cancel: stacked while the row is still live, a fresh
+row from the restored end once it lapsed. `nextPaymentDate` stays at the restored end (the
+column is NOT NULL; the pending cancel, not the date, is what stops the charge).
+
+A copy of a refund whose `payment_refunded` is already stored takes nothing back. Example:
+A to 20 Dec; B stacked on 15 Dec to 20 Jan; a refund of A on 16 Dec changes nothing; a
+refund of B on 17 Dec restores 20 Dec.
+
+The refund backfill (`charges:reprocess-refunded`) goes through the same path, so running
+it reverts the payments of refunds it attributes.
+
+A fresh payment that resumed a lapsed one records that payment's end P as the end before
+it, so a refund with P still ahead (a cancel with time left, withdrawn by paying) puts the
+fresh payment back at P, cancelled from the refund — the date the CRM restores for the
+contact.
+
+Billing keeps these dates per payment; the CRM takes the maximum over the contact's
+subscriptions. Example: A renews sub-1 to 17 Jan (from its end E), sub-2 ends 20 Dec, A
+is refunded: billing puts sub-1 back at E, cancelled (or lapses it at the refund when E
+is not after it) and leaves sub-2 at 20 Dec; the CRM's max(E, 20 Dec) is the later of
+those two billing dates.
+
+## Proof on Postgres
+
+`src/modules/charge/test/refund.e2e.ts`, the `refund dates:` scenarios (`npm run test:e2e`,
+Docker): the extension writes, the locked refund target, the revert UPDATEs and
+`periodRefunded`, through the real pipeline — B4 above, restore → same-end renewal →
+checkout, a refunded early renewal cancelled and lapsed uncharged at the restored end
+then resumed by a checkout, a refund of a payment that resumed a cancelled one, a refund
+copy after a newer payment, a repurchase after a whole refund, a
+pre-0031 order, and a renewal at P + 14 d.

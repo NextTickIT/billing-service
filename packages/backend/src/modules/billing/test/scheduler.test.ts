@@ -150,8 +150,9 @@ const makeSubsMock = (
   insert: die,
   extend: die,
   findByExternalUser: die,
+  recordExtension: () => Effect.void,
   resumeFacts: () =>
-    Effect.succeed({ unpaidCardCheck: false }),
+    Effect.succeed({ refunded: false, unpaidCardCheck: false }),
   findByContactName: die,
   listAll: die,
   requestCancel: die,

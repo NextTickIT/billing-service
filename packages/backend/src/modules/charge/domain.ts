@@ -45,6 +45,7 @@ import {
 } from '@/modules/charge/data-access.js';
 import { Outbox } from '@/modules/outbox/domain.js';
 import { paymentReactivated } from '@/modules/payment/cancel.js';
+import { refundRevert } from '@/modules/payment/domain.js';
 import { PAYMENT_ORDER_PREFIX } from '@/modules/payment/matcher.js';
 import { WFP_REGULAR_MARKER } from '@/modules/wayforpay/contracts.js';
 
@@ -443,7 +444,8 @@ export type RefundableOriginal = SettledOriginal & {
 
 /**
  * payment_refunded — the provider returned money for a settled order (docs/34). The user
- * and the payment are the reversed charge's fixation; the payment itself is not changed.
+ * and the payment are the reversed charge's fixation. The event itself changes nothing;
+ * `revertRefundedPeriod` takes the time back before it is published (docs/35).
  * `amount` is the magnitude the provider reported on the refund row.
  */
 export const paymentRefunded = (
@@ -685,10 +687,49 @@ const recordCardChange = (
   });
 
 /**
+ * Take back what the refunded order bought (`refundRevert`, OPERATOR 2026-12-11), under
+ * the payment's row lock, before the refund is published: the payment returns to the end
+ * before that order's extension, or lapses at the refund. Decided by which extension is
+ * current, so a refund of an older order, or one a newer payment stacked on, changes
+ * nothing.
+ */
+const revertRefundedPeriod = (
+  deps: HandleDeps,
+  refund: Charge,
+  original: RefundableOriginal,
+) =>
+  deps.repo
+    .lockRefundTarget(
+      original.paymentId,
+      refund.externalRef,
+      eventId(original.idemKey, 'succeeded'),
+    )
+    .pipe(
+      Effect.flatMap((found) => {
+        const revert = Option.match(found, {
+          onNone: () => ({ kind: 'none' }) as const,
+          onSome: (target) => refundRevert(target, refund.occurredAt),
+        });
+        return revert.kind === 'none'
+          ? Effect.void
+          : deps.repo
+              .applyRefundRevert(original.paymentId, revert)
+              .pipe(
+                Effect.tap(() =>
+                  Effect.logInfo(`REFUND_REVERT ${revert.kind}`).pipe(
+                    Effect.annotateLogs('paymentId', original.paymentId),
+                  ),
+                ),
+              );
+      }),
+    );
+
+/**
  * A refund (docs/34). No matcher accepts one: it is reported against the order's settled,
  * fixed success, read under the order lock. Its quarantine row, if an earlier run left
  * one, is closed. A refund with no such original, or whose original was bound without a
- * payment (D11), is quarantined as any unknown charge.
+ * payment (D11), is quarantined as any unknown charge. The payment loses the time the
+ * refunded money bought (`revertRefundedPeriod`).
  */
 const recordRefund = (
   deps: HandleDeps,
@@ -712,6 +753,11 @@ const recordRefund = (
     const stored = yield* deps.repo.eventStored(
       refundEventId(event.externalRef),
     );
+    // A copy of a refund already reported takes nothing back a second time: the
+    // payment may have been paid again since.
+    if (!stored) {
+      yield* revertRefundedPeriod(deps, event, refundable);
+    }
     yield* deps.publish(paymentRefunded(event, refundable));
     yield* deps.repo.resolveQuarantineByRefund(incomingId);
     yield* deps.repo.setMatchResult(incomingId, 'matched');
