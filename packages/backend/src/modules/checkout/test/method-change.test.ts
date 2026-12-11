@@ -385,7 +385,9 @@ const recordingRepo = () => {
     recordRetry: die,
     markRenewalFailed: die,
     findByExternalUser: die,
-    resumeFacts: die,
+    recordExtension: () => Effect.void,
+    resumeFacts: () =>
+      Effect.succeed({ refunded: false, unpaidCardCheck: false }),
     findByContactName: die,
     listAll: die,
     requestCancel: die,

@@ -687,33 +687,37 @@ const recordCardChange = (
   });
 
 /**
- * Take back what the refunded success bought (`refundRevert`, OPERATOR 2026-12-11), under
- * the payment's row lock, before the refund is published: the payment returns to its
- * earlier end, or lapses at the refund. A copy of the same refund finds the end already
- * moved and writes nothing.
+ * Take back what the refunded order bought (`refundRevert`, OPERATOR 2026-12-11), under
+ * the payment's row lock, before the refund is published: the payment returns to the end
+ * before that order's extension, or lapses at the refund. Decided by which extension is
+ * current, so a refund of an older order, or one a newer payment stacked on, changes
+ * nothing.
  */
 const revertRefundedPeriod = (
   deps: HandleDeps,
-  paymentId: string,
-  original: SettledOriginal,
-  refundAt: Date,
+  refund: Charge,
+  original: RefundableOriginal,
 ) =>
   deps.repo
-    .refundedPeriodFacts(paymentId, eventId(original.idemKey, 'succeeded'))
+    .lockRefundTarget(
+      original.paymentId,
+      refund.externalRef,
+      eventId(original.idemKey, 'succeeded'),
+    )
     .pipe(
       Effect.flatMap((found) => {
-        if (Option.isNone(found)) {
-          return Effect.void;
-        }
-        const revert = refundRevert(found.value, refundAt);
+        const revert = Option.match(found, {
+          onNone: () => ({ kind: 'none' }) as const,
+          onSome: (target) => refundRevert(target, refund.occurredAt),
+        });
         return revert.kind === 'none'
           ? Effect.void
           : deps.repo
-              .applyRefundRevert(paymentId, found.value.currentEnd, revert)
+              .applyRefundRevert(original.paymentId, revert)
               .pipe(
                 Effect.tap(() =>
                   Effect.logInfo(`REFUND_REVERT ${revert.kind}`).pipe(
-                    Effect.annotateLogs('paymentId', paymentId),
+                    Effect.annotateLogs('paymentId', original.paymentId),
                   ),
                 ),
               );
@@ -749,12 +753,11 @@ const recordRefund = (
     const stored = yield* deps.repo.eventStored(
       refundEventId(event.externalRef),
     );
-    yield* revertRefundedPeriod(
-      deps,
-      refundable.paymentId,
-      original,
-      event.occurredAt,
-    );
+    // A copy of a refund already reported takes nothing back a second time: the
+    // payment may have been paid again since.
+    if (!stored) {
+      yield* revertRefundedPeriod(deps, event, refundable);
+    }
     yield* deps.publish(paymentRefunded(event, refundable));
     yield* deps.repo.resolveQuarantineByRefund(incomingId);
     yield* deps.repo.setMatchResult(incomingId, 'matched');

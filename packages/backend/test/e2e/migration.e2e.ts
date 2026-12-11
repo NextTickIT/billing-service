@@ -446,7 +446,12 @@ const r5ReuseIsolation = async (http: Http) => {
 const r6SettlesOnPastDue = async (http: Http, sub: Payment) => {
   await insertSessions([lapsedLink('chk_r6', sub.externalUserId, 'migration')]);
   const repl = await replacementOf(http, 'chk_r6');
-  await w4pCallback(http, 'Approved', { ref: repl, amount: 300 });
+  // Paid in past due, before quarantine (the old end + 14 d, docs/35): it stacks.
+  await w4pCallback(http, 'Approved', {
+    ref: repl,
+    amount: 300,
+    at: new Date('2026-01-05T00:00:00Z'),
+  });
   assert.equal(
     await endDateOf(http, sub.id),
     '2026-02-01',

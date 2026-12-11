@@ -37,8 +37,9 @@ const config: SchedulerConfig = {
   payNowClaimGraceSeconds: 3600,
 };
 
-/** "Now" for every tick: after every fixture's due date, so `findDue`'s rows are due. */
-const NOW = new Date('2026-03-01T00:00:00Z');
+/** "Now" for every tick: after every fixture's due date, so `findDue`'s rows are due, and
+ * on the base row's last retry day (its end + 7 d), before quarantine (docs/35). */
+const NOW = new Date('2026-02-08T00:00:00Z');
 
 const baseSub: Payment = {
   id: 'sub-1',
@@ -149,7 +150,9 @@ const makeSubsMock = (
   insert: die,
   extend: die,
   findByExternalUser: die,
-  resumeFacts: die,
+  recordExtension: () => Effect.void,
+  resumeFacts: () =>
+    Effect.succeed({ refunded: false, unpaidCardCheck: false }),
   findByContactName: die,
   listAll: die,
   requestCancel: die,
@@ -553,7 +556,7 @@ it.effect(
       };
       const { deps, calls } = makeDeps(sub);
 
-      yield* tick(deps);
+      yield* tick(deps, makeSchedulerState(), new Date('2026-02-16T00:00:00Z'));
 
       // Advances from the anchor (2026-02-15) → 2026-03-15
       expect(

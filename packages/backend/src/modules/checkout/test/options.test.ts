@@ -338,6 +338,7 @@ const settlementRepos = (row: Payment | null, writes: Writes) => {
     recordRetry: unused,
     markRenewalFailed: unused,
     findByExternalUser: () => Effect.succeed(row === null ? [] : [row]),
+    recordExtension: () => Effect.void,
     resumeFacts: () =>
       Effect.succeed({ refunded: false, unpaidCardCheck: false }),
     findByContactName: unused,

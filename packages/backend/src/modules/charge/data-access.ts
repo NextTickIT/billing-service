@@ -6,10 +6,7 @@ import { PaymentStatus } from '@billing-service/shared';
 
 import { requireRow } from '@/infra/db/rows.js';
 import type { Charge, ChargeStatus } from '@/modules/charge/contracts.js';
-import type {
-  RefundedPeriodFacts,
-  RefundRevert,
-} from '@/modules/payment/domain.js';
+import type { RefundRevert, RefundTarget } from '@/modules/payment/domain.js';
 
 /** How an incoming charge resolved, cached on the row for the operator/audit. */
 export type MatchOutcome = 'unmatched' | 'matched' | 'quarantined';
@@ -158,28 +155,30 @@ export interface ChargeRepo {
     boundPaymentId: string | null,
   ) => Effect.Effect<void, SqlError.SqlError>;
   /**
-   * Close a refund charge's quarantine row, if it has one, because the refund was
-   * attributed to its original. No payment is bound: that is `resolveQuarantine`.
+   * The refunded order's extension and the payment's current one (`RefundTarget`), with
+   * the payment row locked to the end of the transaction so the revert that follows
+   * builds on them. None when the payment is not stored.
    */
-  /**
-   * The payment's dates around the refunded success `originalEventId`, with the payment row
-   * locked to the end of the transaction so the revert that follows builds on them. None
-   * when the payment or that success is not stored.
-   */
-  readonly refundedPeriodFacts: (
+  readonly lockRefundTarget: (
     paymentId: string,
+    orderRef: string,
     originalEventId: string,
-  ) => Effect.Effect<Option.Option<RefundedPeriodFacts>, SqlError.SqlError>;
+  ) => Effect.Effect<Option.Option<RefundTarget>, SqlError.SqlError>;
   /**
-   * Write what a refund takes back (`refundRevert`), only while the payment still ends at
-   * `expectedEnd`. `restore`: the end and the next charge move back to that date. `lapse`:
-   * the payment is cancelled, ending (and never charged again) at the refund moment.
+   * Write what a refund takes back (`refundRevert`), under the lock `lockRefundTarget`
+   * took. `legacy`: the period is marked refunded, no date moves. `restore`: the end and
+   * the next charge move back, the earlier extension is current again. `lapse`: the
+   * payment is cancelled, ending (and never charged again) at the refund moment, its
+   * period refunded.
    */
   readonly applyRefundRevert: (
     paymentId: string,
-    expectedEnd: Date,
     revert: Exclude<RefundRevert, { readonly kind: 'none' }>,
   ) => Effect.Effect<void, SqlError.SqlError>;
+  /**
+   * Close a refund charge's quarantine row, if it has one, because the refund was
+   * attributed to its original. No payment is bound: that is `resolveQuarantine`.
+   */
   readonly resolveQuarantineByRefund: (
     incomingEventId: string,
   ) => Effect.Effect<void, SqlError.SqlError>;
@@ -361,59 +360,69 @@ const resolveQuarantineByRefund =
       WHERE "incomingEventId" = ${incomingEventId} AND status = 'open'
     `.pipe(Effect.asVoid);
 
-// The end before the refunded success: the latest earlier end-moving event of the same
-// payment (a success that reported a window, or an operator defer) whose own money was not
-// refunded, ignoring the refunded charge's own companions (same correlation id).
-const refundedPeriodFacts =
-  (sql: SqlClient.SqlClient) => (paymentId: string, originalEventId: string) =>
-    sql<RefundedPeriodFacts>`
-      SELECT p."currentPeriodEnd" AS "currentEnd",
-        (s.payload->>'periodEnd')::timestamptz AS "refundedEnd",
-        (SELECT COALESCE(e.payload->>'periodEnd', e.payload->>'newPeriodEnd')::timestamptz
-         FROM domain_events e
-         WHERE e."aggregateId" = s."aggregateId"
-           AND e.name IN ('initial_payment_succeeded', 'recurring_payment_succeeded',
-                          'one_time_purchase_succeeded', 'payment_deferred')
-           AND COALESCE(e.payload->>'periodEnd', e.payload->>'newPeriodEnd') IS NOT NULL
-           AND e."createdAt" < s."createdAt"
-           AND e."correlationId" <> s."correlationId"
-           AND NOT EXISTS (
-             SELECT 1 FROM domain_events r
-             WHERE r.name = 'payment_refunded' AND r."aggregateId" = e."aggregateId"
-               AND r.payload->>'originalEventId' = e.id)
-         ORDER BY e."createdAt" DESC, e.id DESC
-         LIMIT 1) AS "previousEnd"
-      FROM payments p
-      JOIN domain_events s ON s.id = ${originalEventId}
-      WHERE p.id = ${paymentId}
-      FOR UPDATE OF p
-    `.pipe(Effect.map((rows) => Option.fromNullable(rows[0])));
+// The lock is its own statement and the read a fresh one after it, so the read sees what
+// a transaction the lock waited for committed. `legacyCurrent`: no extension recorded on
+// the payment, and the refunded success is its latest one that reported a window (the
+// same test migration 0031 backfilled with).
+const lockRefundTarget =
+  (sql: SqlClient.SqlClient) =>
+  (paymentId: string, orderRef: string, originalEventId: string) =>
+    sql`SELECT id FROM payments WHERE id = ${paymentId} FOR UPDATE`.pipe(
+      Effect.andThen(
+        sql<RefundTarget>`
+          SELECT p."currentExtensionId", x.id AS "extensionId", x."endBefore",
+            x."previousExtensionId",
+            (p."currentExtensionId" IS NULL AND ${originalEventId} = (
+              SELECT s.id FROM domain_events s
+              WHERE s."aggregateId" = p.id::text
+                AND s.name IN ('initial_payment_succeeded', 'recurring_payment_succeeded',
+                               'one_time_purchase_succeeded')
+                AND s.payload->>'periodEnd' IS NOT NULL
+              ORDER BY s."createdAt" DESC, s.id DESC
+              LIMIT 1)) IS TRUE AS "legacyCurrent"
+          FROM payments p
+          LEFT JOIN payment_extensions x
+            ON x."paymentId" = p.id AND x."orderRef" = ${orderRef}
+          WHERE p.id = ${paymentId}
+        `,
+      ),
+      Effect.map((rows) => Option.fromNullable(rows[0])),
+    );
 
 const applyRefundRevert =
   (sql: SqlClient.SqlClient) =>
   (
     paymentId: string,
-    expectedEnd: Date,
     revert: Exclude<RefundRevert, { readonly kind: 'none' }>,
-  ) =>
-    (revert.kind === 'restore'
-      ? sql`
+  ) => {
+    switch (revert.kind) {
+      case 'legacy':
+        return sql`
+          UPDATE payments SET "periodRefunded" = true, "updatedAt" = now()
+          WHERE id = ${paymentId}
+        `.pipe(Effect.asVoid);
+      case 'restore':
+        return sql`
           UPDATE payments
           SET "currentPeriodEnd" = ${revert.end}, "nextPaymentDate" = ${revert.end},
               "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.end}),
+              "currentExtensionId" = ${revert.currentExtensionId},
               "updatedAt" = now()
-          WHERE id = ${paymentId} AND "currentPeriodEnd" = ${expectedEnd}
-        `
-      : sql`
+          WHERE id = ${paymentId}
+        `.pipe(Effect.asVoid);
+      case 'lapse':
+        return sql`
           UPDATE payments
           SET status = ${PaymentStatus.Cancelled},
               "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
               "currentPeriodEnd" = ${revert.at}, "nextPaymentDate" = ${revert.at},
               "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.at}),
+              "currentExtensionId" = NULL, "periodRefunded" = true,
               "updatedAt" = now()
-          WHERE id = ${paymentId} AND "currentPeriodEnd" = ${expectedEnd}
-        `
-    ).pipe(Effect.asVoid);
+          WHERE id = ${paymentId}
+        `.pipe(Effect.asVoid);
+    }
+  };
 
 const eventStored = (sql: SqlClient.SqlClient) => (id: string) =>
   sql<{ readonly found: boolean }>`
@@ -464,7 +473,7 @@ export const makeChargeRepo = (sql: SqlClient.SqlClient): ChargeRepo => ({
   getQuarantine: getQuarantine(sql),
   resolveQuarantine: resolveQuarantine(sql),
   resolveQuarantineByRefund: resolveQuarantineByRefund(sql),
-  refundedPeriodFacts: refundedPeriodFacts(sql),
+  lockRefundTarget: lockRefundTarget(sql),
   applyRefundRevert: applyRefundRevert(sql),
   eventStored: eventStored(sql),
   listQuarantinedRefunds: listQuarantinedRefunds(sql),

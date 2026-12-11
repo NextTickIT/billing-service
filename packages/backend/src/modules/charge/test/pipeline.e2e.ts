@@ -12,6 +12,7 @@ import { ChargePipeline } from '@/modules/charge/domain.js';
 import {
   drain,
   eq,
+  onDate,
   registerHandlers,
   type EffectE2eContext,
   type EffectScenario,
@@ -452,7 +453,7 @@ const driveScheduler = Effect.gen(function* () {
         Effect.die('manual checkout unused: this payment has a token'),
     },
     NO_NOTICE_CONFIG,
-  );
+  ).pipe(onDate(new Date('2026-01-01T00:00:00Z')));
   yield* drain;
 });
 

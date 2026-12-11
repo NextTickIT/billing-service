@@ -161,10 +161,11 @@ const schedulerAdvance = (
   sub: Payment,
 ) =>
   ledgerClaimAdvance(sql)(orderReferenceOf(sub))(
+    // Charged on its due date, as the scheduler does.
     advanceLocked(subs, orderReferenceOf(sub))(
       sub.id,
       sub.period,
-      new Date(),
+      sub.nextPaymentDate,
       isLive,
     ).pipe(
       Effect.map((advanced) => ({ settlement: settlementOf(advanced, sub) })),
@@ -1931,7 +1932,13 @@ const driveP28D = Effect.gen(function* () {
     }),
   );
   yield* (yield* settlementHandler())(
-    asPayload(callback('chk_p28d', 'w4pcb:chk_p28d|Approved', new Date())),
+    asPayload(
+      callback(
+        'chk_p28d',
+        'w4pcb:chk_p28d|Approved',
+        new Date('2026-05-25T00:00:00Z'),
+      ),
+    ),
   );
   return yield* current(makePaymentRepo(sql), sub.id);
 });
@@ -1976,7 +1983,12 @@ const payUsdProlong = (contact: string, c: ChargeSeed) =>
     });
     const chk = `chk_${contact.replace('sp:', '')}`;
     yield* makeCheckoutRepo(sql).insert(prolongSession(sub, chk, FAR, null));
-    const paid = callback(chk, `w4pcb:${chk}|Approved`, new Date(), c);
+    const paid = callback(
+      chk,
+      `w4pcb:${chk}|Approved`,
+      new Date('2026-07-25T00:00:00Z'),
+      c,
+    );
     yield* (yield* settlementHandler())(asPayload(paid));
     return yield* current(subs, sub.id);
   });

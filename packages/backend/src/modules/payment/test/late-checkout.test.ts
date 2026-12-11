@@ -7,11 +7,13 @@ import { Effect, Option } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import type {
+  AdvanceAnchor,
   ExtendPayment,
+  ExtensionInput,
   PaymentRepo,
   ResumeFacts,
 } from '@/modules/payment/data-access.js';
-import { createOrExtend } from '@/modules/payment/domain.js';
+import { advanceLocked, createOrExtend } from '@/modules/payment/domain.js';
 
 /*
  * A new checkout from someone whose subscription ran out unpaid (OPERATOR 2026-12-11).
@@ -21,7 +23,9 @@ import { createOrExtend } from '@/modules/payment/domain.js';
  * (quarantine), when the period that ended at P was refunded, when P was only a card
  * check's promise (no money ever taken), or with no earlier subscription, the period
  * counts from the payment moment. The same 14 days and refund rule hold on a payment
- * still live when the checkout lands.
+ * still live when the checkout lands, and on a renewal or arrears charge credited to it.
+ * Every order that moves an end is recorded with the end it moved from, so a refund can
+ * take back exactly what it bought.
  */
 
 const at = (iso: string) => new Date(iso);
@@ -71,11 +75,22 @@ const repoWith = (
 ) => {
   const inserted: CreatePayment[] = [];
   const extended: ExtendPayment[] = [];
+  const advanced: AdvanceAnchor[] = [];
+  const extensions: (ExtensionInput & { readonly id: string })[] = [];
   const found = () => Effect.succeed(Option.fromNullable(live));
   const repo = {
+    transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
     findActiveRecurringByExternalUser: found,
     lockById: found,
     findByExternalUser: () => Effect.succeed(history),
+    recordExtension: (id: string, ext: ExtensionInput) =>
+      Effect.sync(() => {
+        extensions.push({ id, ...ext });
+      }),
+    advanceAfterSuccess: (_id: string, anchor: AdvanceAnchor) =>
+      Effect.sync(() => {
+        advanced.push(anchor);
+      }),
     resumeFacts: (id: string) => Effect.succeed(facts[id] ?? noFacts),
     insert: (input: CreatePayment) =>
       Effect.sync(() => {
@@ -88,7 +103,7 @@ const repoWith = (
       }),
     markFirstMoney: () => Effect.void,
   } as unknown as PaymentRepo;
-  return { repo, inserted, extended };
+  return { repo, inserted, extended, advanced, extensions };
 };
 
 const refundedFacts = { sub_old: { refunded: true, unpaidCardCheck: false } };
@@ -278,6 +293,20 @@ describe('a checkout after an unpaid lapse', () => {
     expect(result.periodEnd).toEqual(at('2027-01-11T00:00:00.000Z'));
   });
 
+  it('a resumed checkout keeps the old paid-until whatever start date the session carried', () => {
+    const { repo } = repoWith([makePayment()]);
+
+    const result = Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-17T09:00:00.000Z'),
+        startsAt: at('2026-12-10T00:00:00.000Z'),
+      }),
+    );
+
+    expect(result.periodStart).toEqual(previousEnd);
+    expect(result.periodEnd).toEqual(at('2027-01-04T00:00:00.000Z'));
+  });
+
   it('a one-time checkout in past due still counts from the payment', () => {
     const { repo } = repoWith([makePayment()]);
 
@@ -356,4 +385,148 @@ describe('a checkout onto a payment that is still live', () => {
       expect(extended[0]?.nextPaymentDate).toEqual(at(expectedEnd));
     },
   );
+});
+
+describe('the order behind each end is recorded', () => {
+  it('a new payment records its order with no end before it', () => {
+    const { repo, extensions } = repoWith([]);
+
+    Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-10T12:00:00.000Z'),
+        moneyRef: 'ord_new',
+      }),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_new',
+        orderRef: 'ord_new',
+        endBefore: null,
+        endAfter: at('2027-01-07T12:00:00.000Z'),
+      },
+    ]);
+  });
+
+  it('a checkout stacked on a live payment records the end it moved from', () => {
+    const { repo, extensions } = repoWith([liveRow], {}, liveRow);
+
+    Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-01T00:00:00.000Z'),
+        moneyRef: 'ord_stack',
+      }),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_live',
+        orderRef: 'ord_stack',
+        endBefore: previousEnd,
+        endAfter: at('2027-01-04T00:00:00.000Z'),
+      },
+    ]);
+  });
+
+  it('a card check records no order: it bought no time', () => {
+    const { repo, extensions } = repoWith([]);
+
+    Effect.runSync(
+      createOrExtend(repo)({
+        ...makeCheckout('2026-12-10T12:00:00.000Z'),
+        moneyRef: 'ord_check',
+        firstCharge: 'card_check',
+        startsAt: at('2026-12-20T00:00:00.000Z'),
+      }),
+    );
+
+    expect(extensions).toEqual([]);
+  });
+
+  it('a charge without an order reference records nothing', () => {
+    const { repo, extensions } = repoWith([]);
+
+    Effect.runSync(
+      createOrExtend(repo)(makeCheckout('2026-12-10T12:00:00.000Z')),
+    );
+
+    expect(extensions).toEqual([]);
+  });
+});
+
+const advanceCases: {
+  role: string;
+  facts?: Record<string, ResumeFacts>;
+  creditedAt: string;
+  expectedStart: string;
+  expectedEnd: string;
+}[] = [
+  {
+    role: 'just before quarantine stacks onto the old paid-until',
+    creditedAt: '2026-12-20T23:59:59.999Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
+  },
+  {
+    role: 'exactly when quarantine starts counts from the charge (the 21 Dec example)',
+    creditedAt: '2026-12-21T00:00:00.000Z',
+    expectedStart: '2026-12-21T00:00:00.000Z',
+    expectedEnd: '2027-01-18T00:00:00.000Z',
+  },
+  {
+    role: 'whose current period was refunded counts from the charge',
+    facts: { sub_live: { refunded: true, unpaidCardCheck: false } },
+    creditedAt: '2026-12-10T12:00:00.000Z',
+    expectedStart: '2026-12-10T12:00:00.000Z',
+    expectedEnd: '2027-01-07T12:00:00.000Z',
+  },
+];
+
+describe('a renewal or arrears charge credited to a payment', () => {
+  it.each(advanceCases)(
+    '$role',
+    ({ facts, creditedAt, expectedStart, expectedEnd }) => {
+      const owing = makePayment({ ...liveRow, status: PaymentStatus.PastDue });
+      const { repo, advanced } = repoWith([owing], facts, owing);
+
+      Effect.runSync(
+        advanceLocked(repo, 'ord_renew')(
+          'sub_live',
+          'P28D',
+          at(creditedAt),
+          () => true,
+        ),
+      );
+
+      expect(advanced).toEqual([
+        {
+          currentPeriodStart: at(expectedStart),
+          currentPeriodEnd: at(expectedEnd),
+          nextPaymentDate: at(expectedEnd),
+        },
+      ]);
+    },
+  );
+
+  it('records its order with the end it moved from', () => {
+    const { repo, extensions } = repoWith([liveRow], {}, liveRow);
+
+    Effect.runSync(
+      advanceLocked(repo, 'ord_renew')(
+        'sub_live',
+        'P28D',
+        at('2026-12-07T00:00:00.000Z'),
+        () => true,
+      ),
+    );
+
+    expect(extensions).toEqual([
+      {
+        id: 'sub_live',
+        orderRef: 'ord_renew',
+        endBefore: previousEnd,
+        endAfter: at('2027-01-04T00:00:00.000Z'),
+      },
+    ]);
+  });
 });

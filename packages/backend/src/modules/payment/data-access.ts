@@ -58,14 +58,23 @@ export interface AdvanceAnchor {
  * Success` reset the retry state (a good payment restores standing).
  */
 /**
- * Why a checkout may not resume a payment's end (OPERATOR 2026-12-11). `refunded`: the
- * period ending there was refunded, so that time never resumes. `unpaidCardCheck`: a card
- * check created the payment and it never took money — its end was the date the payer was
- * paid elsewhere until, not time billing sold.
+ * Why a payment's end may not be resumed or stacked on (OPERATOR 2026-12-11). `refunded`:
+ * a refund took back the money behind the time ending there (`periodRefunded`), so that
+ * time never resumes. `unpaidCardCheck`: a card check created the payment and it never
+ * took money — its end was the date the payer was paid elsewhere until, not time billing
+ * sold.
  */
 export interface ResumeFacts {
   readonly refunded: boolean;
   readonly unpaidCardCheck: boolean;
+}
+
+/** An order's money moved a payment's end from `endBefore` (null: the order created the
+ * row) to `endAfter` (`PaymentRepo.recordExtension`). */
+export interface ExtensionInput {
+  readonly orderRef: string;
+  readonly endBefore: Date | null;
+  readonly endAfter: Date;
 }
 
 export interface PaymentRepo {
@@ -164,6 +173,16 @@ export interface PaymentRepo {
   readonly resumeFacts: (
     id: string,
   ) => Effect.Effect<ResumeFacts, SqlError.SqlError>;
+  /**
+   * Record that `ext.orderRef`'s money bought the payment's current end (docs/35): a
+   * `payment_extensions` row chained to the extension current before it, made current,
+   * and the period no longer refunded. A second record of the same order is a no-op.
+   * Called in the crediting transaction, after the write that moved the end.
+   */
+  readonly recordExtension: (
+    id: string,
+    ext: ExtensionInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
   /** Payments whose cached contact name/username/email/phone matches the query
    * (case-insensitive substring) — the operator's search-by-name. */
   readonly findByContactName: (
@@ -418,25 +437,12 @@ const findByExternalUser =
       ORDER BY "createdAt" DESC
     `;
 
-// `refunded`: the success that bought the period ending at `currentPeriodEnd` was
-// refunded (a payment from before refunds moved the dates), or a refund lapsed the payment
-// at that very instant (`ChargeRepo.applyRefundRevert` sets the end to the refund's
-// `occurredAt`). The `payment_refunded` rows are found by the partial index of 0031.
 const resumeFacts = (sql: SqlClient.SqlClient) => (id: string) =>
   sql<ResumeFacts>`
-    SELECT
-      EXISTS (
-        SELECT 1
-        FROM domain_events r
-        LEFT JOIN domain_events s ON s.id = r.payload->>'originalEventId'
-        WHERE r.name = 'payment_refunded' AND r."aggregateId" = p.id::text
-          AND ((s.payload->>'periodEnd')::timestamptz = p."currentPeriodEnd"
-               OR r."occurredAt" = p."currentPeriodEnd")
-      ) AS refunded,
-      (p."firstCharge" = 'card_check' AND p."firstMoneyAt" IS NULL)
-        AS "unpaidCardCheck"
-    FROM payments p
-    WHERE p.id = ${id}
+    SELECT "periodRefunded" AS refunded,
+      ("firstCharge" = 'card_check' AND "firstMoneyAt" IS NULL) AS "unpaidCardCheck"
+    FROM payments
+    WHERE id = ${id}
   `.pipe(
     Effect.map(
       (rows) => rows[0] ?? { refunded: false, unpaidCardCheck: false },
@@ -658,6 +664,25 @@ const deferCharge =
       WHERE id = ${id} AND status = ${PaymentStatus.Active} AND "retryAttempt" = 0
     `.pipe(Effect.asVoid);
 
+// The previous extension is read in the INSERT's own snapshot, before the UPDATE
+// re-points the row; the casts type the parameters of an INSERT ... SELECT.
+const recordExtension =
+  (sql: SqlClient.SqlClient) => (id: string, ext: ExtensionInput) =>
+    sql`
+      WITH ext AS (
+        INSERT INTO payment_extensions
+          ("paymentId", "orderRef", "endBefore", "endAfter", "previousExtensionId")
+        SELECT id, ${ext.orderRef}::text, ${ext.endBefore}::timestamptz,
+               ${ext.endAfter}::timestamptz, "currentExtensionId"
+        FROM payments WHERE id = ${id}
+        ON CONFLICT ("paymentId", "orderRef") DO NOTHING
+        RETURNING id, "paymentId"
+      )
+      UPDATE payments p
+      SET "currentExtensionId" = ext.id, "periodRefunded" = false
+      FROM ext WHERE p.id = ext."paymentId"
+    `.pipe(Effect.asVoid);
+
 const markFirstMoney =
   (sql: SqlClient.SqlClient) => (id: string, ref: string) =>
     sql`
@@ -802,6 +827,7 @@ export const makePaymentRepo = (sql: SqlClient.SqlClient): PaymentRepo => ({
   findUpcomingForNotice: findUpcomingForNotice(sql),
   findById: findById(sql),
   resumeFacts: resumeFacts(sql),
+  recordExtension: recordExtension(sql),
   lockById: lockById(sql),
   findDue: findDue(sql),
   insert: insert(sql),

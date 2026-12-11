@@ -46,7 +46,9 @@ const unusedSubs: PaymentRepo = {
   recordRetry: () => Effect.die('unused'),
   markRenewalFailed: () => Effect.die('unused'),
   findByExternalUser: () => Effect.die('unused'),
-  resumeFacts: () => Effect.die('unused'),
+  recordExtension: () => Effect.void,
+  resumeFacts: () =>
+    Effect.succeed({ refunded: false, unpaidCardCheck: false }),
   findByContactName: () => Effect.die('unused'),
   listAll: () => Effect.die('unused'),
   requestCancel: () => Effect.die('unused'),
@@ -369,6 +371,13 @@ const owingPayment: Payment = {
   updatedAt: new Date(0),
 };
 
+/** An arrears charge paid inside the owed end's past due (before quarantine at its end +
+ * 14 d, docs/35), so the credited period stacks on that end. */
+const arrearsEvent: Charge = {
+  ...event,
+  occurredAt: new Date('2026-01-10T00:00:00Z'),
+};
+
 const owedCardChange: Match = {
   matched: true,
   kind: 'card_change',
@@ -415,7 +424,10 @@ it.effect(
             return won;
           }),
       };
-      const owedEvent: Charge = { ...event, payload: { recToken: 'newtok' } };
+      const owedEvent: Charge = {
+        ...arrearsEvent,
+        payload: { recToken: 'newtok' },
+      };
       const applier = makeCheckoutApplier(subs, checkout, legacyApproval);
 
       const first = yield* applier(owedEvent, owedCardChange);
@@ -619,7 +631,7 @@ it.effect(
       // The row now renews P1M (owingPayment.period); the arrears session was minted P4W.
       const { applier, advances } = cardChangeRepo(PaymentStatus.Active);
 
-      const result = yield* applier(event, {
+      const result = yield* applier(arrearsEvent, {
         ...owedCardChange,
         period: 'P4W',
       });

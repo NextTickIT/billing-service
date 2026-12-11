@@ -21,6 +21,8 @@ import {
   withWorker,
 } from '@/modules/charge/test/e2e-harness.js';
 import { makeCheckoutRepo } from '@/modules/checkout/data-access.js';
+import { makePaymentRepo } from '@/modules/payment/data-access.js';
+import { advanceLocked, isLive } from '@/modules/payment/domain.js';
 import { normalizeCallback } from '@/modules/wayforpay/callback.js';
 import { makePollerStateRepo } from '@/modules/wayforpay/poller-state.js';
 import { pollTick } from '@/modules/wayforpay/poller.js';
@@ -28,7 +30,10 @@ import { pollTick } from '@/modules/wayforpay/poller.js';
 /**
  * Refunds through the real queue and database (docs/34): a WayForPay refund of a settled
  * order becomes one `payment_refunded`, whichever copies of it arrive, and a refund is
- * never bound as a payment.
+ * never bound as a payment. The `refund dates:` scenarios prove on Postgres what a refund
+ * takes back (docs/35): the extension each order recorded (`payment_extensions`), the
+ * locked target read (`ChargeRepo.lockRefundTarget`), the revert UPDATEs and the
+ * `periodRefunded` fact a later payment reads. Run with `npm run test:e2e` (Docker).
  */
 
 const BUYER = '64b7f0c2a1d3e4f5a6b7c8d9';
@@ -219,7 +224,7 @@ const capturingLogs = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
 
 const reprocess = Effect.flatMap(ChargePipeline, (p) => p.reprocessRefunded());
 
-const pollRefund = (orderReference: string) =>
+const pollRefund = (orderReference: string, createdDate = '1788600000') =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* pollTick(
@@ -230,7 +235,7 @@ const pollRefund = (orderReference: string) =>
               {
                 transactionType: 'REFUND',
                 orderReference,
-                createdDate: '1788600000',
+                createdDate,
                 amount: '300',
                 currency: 'UAH',
                 transactionStatus: 'Refunded',
@@ -250,7 +255,215 @@ const pollRefund = (orderReference: string) =>
     yield* drain;
   });
 
+/** WayForPay's `createdDate` (unix seconds) of a UTC midnight. */
+const epoch = (isoDay: string) =>
+  String(Date.parse(`${isoDay}T00:00:00Z`) / 1000);
+
+/** A checkout of the buyer paid on `isoDay` (P1M, its own session). */
+const paidOn = (orderReference: string, isoDay: string) =>
+  Effect.gen(function* () {
+    yield* seedSession(orderReference, BUYER);
+    yield* ingestAll([
+      normalizeCallback({
+        orderReference,
+        amount: '300',
+        currency: 'UAH',
+        transactionStatus: 'Approved',
+        recToken: 'tok_refund',
+        createdDate: epoch(isoDay),
+      }),
+    ]);
+  });
+
+/** The order refunded by callback on `isoDay`. */
+const refundedOn = (orderReference: string, isoDay: string) =>
+  ingestAll([
+    normalizeCallback({
+      orderReference,
+      amount: '300',
+      currency: 'UAH',
+      transactionStatus: 'Refunded',
+      reason: 'Refunded by merchant',
+      createdDate: epoch(isoDay),
+    }),
+  ]);
+
+/** The buyer's payments, oldest first: status, start and end days, refunded flag. */
+const BUYER_ROWS = `SELECT string_agg(status || ' ' || to_char("currentPeriodStart" AT TIME ZONE 'UTC', 'YYYY-MM-DD') || '..' || to_char("currentPeriodEnd" AT TIME ZONE 'UTC', 'YYYY-MM-DD') || ' next ' || to_char("nextPaymentDate" AT TIME ZONE 'UTC', 'YYYY-MM-DD') || CASE WHEN "periodRefunded" THEN ' refunded' ELSE '' END, ' | ' ORDER BY "createdAt", id) FROM payments WHERE "externalUserId" = '${BUYER}'`;
+
+/** Which order's extension bought each payment's current end ('none' when none did). */
+const CURRENT_ORDER = `SELECT string_agg(coalesce(x."orderRef", 'none'), ' | ' ORDER BY p."createdAt", p.id) FROM payments p LEFT JOIN payment_extensions x ON x.id = p."currentExtensionId" WHERE p."externalUserId" = '${BUYER}'`;
+
+const SET_STATUS = (status: number) =>
+  `UPDATE payments SET status = ${String(status)} WHERE "externalUserId" = '${BUYER}'`;
+
+const ACTIVE = '0';
+const RENEWAL_FAILED = 2;
+const PAST_DUE = 1;
+const CANCELLED = '3';
+
+const refundDateScenarios: readonly EffectScenario[] = [
+  {
+    // A (to 20 Dec) then B stacked on 15 Dec (to 20 Jan). Refunding A, an order B stacked
+    // on, changes nothing; refunding B then restores 20 Dec. C, paid on 18 Dec, stacks
+    // back to 20 Jan — the very end B had, which a date comparison took for B's refunded
+    // period — so a checkout after its renewal failed still resumes from 20 Jan.
+    name: 'refund dates: only the current extension is taken back, and a same-end renewal is paid time',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await run(paidOn('chk_b', '2026-12-15'));
+
+        await run(refundedOn('chk_a', '2026-12-16'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2027-01-20 next 2027-01-20`,
+            'a refund of an order a newer one stacked on moves nothing',
+          ],
+        ]);
+
+        await run(refundedOn('chk_b', '2026-12-17'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2026-12-20 next 2026-12-20`,
+            'the refund of the current extension restores the end before it',
+          ],
+          [CURRENT_ORDER, 'chk_a', 'the earlier extension is current again'],
+        ]);
+
+        await run(paidOn('chk_c', '2026-12-18'));
+        await query(SET_STATUS(RENEWAL_FAILED));
+        await run(paidOn('chk_d', '2027-01-25'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${String(RENEWAL_FAILED)} 2026-11-20..2027-01-20 next 2027-01-20 | ${ACTIVE} 2027-01-20..2027-02-20 next 2027-02-20`,
+            'the same-end renewal is paid: the late checkout resumes from its end',
+          ],
+          [
+            CURRENT_ORDER,
+            'chk_c | chk_d',
+            'each end names the order that bought it',
+          ],
+        ]);
+      }),
+  },
+  {
+    name: 'refund dates: a copy of a refund that arrives after a newer payment takes nothing back',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await run(paidOn('chk_b', '2026-12-15'));
+        await run(refundedOn('chk_b', '2026-12-17'));
+        await run(paidOn('chk_c', '2026-12-18'));
+
+        await run(pollRefund('chk_b', epoch('2026-12-17')));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2027-01-20 next 2027-01-20`,
+            'the newer payment keeps its time',
+          ],
+          [countOf('payment_refunded'), '1', 'one refund reported'],
+        ]);
+      }),
+  },
+  {
+    name: 'refund dates: a purchase refunded whole lapses at the refund, and a repurchase does not resume it',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+
+        await run(refundedOn('chk_a', '2026-11-25'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-20..2026-11-25 next 2026-11-25 refunded`,
+            'nothing paid remains: cancelled from the refund, the period refunded',
+          ],
+        ]);
+
+        await run(paidOn('chk_b', '2026-11-27'));
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-20..2026-11-25 next 2026-11-25 refunded | ${ACTIVE} 2026-11-27..2026-12-27 next 2026-12-27`,
+            'the repurchase counts from its own payment',
+          ],
+        ]);
+      }),
+  },
+  {
+    name: 'refund dates: a refund of an order from before extensions were recorded marks its period refunded',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-20'));
+        await query(
+          `UPDATE payments SET "currentExtensionId" = NULL; DELETE FROM payment_extensions`,
+        );
+
+        await run(refundedOn('chk_a', '2026-11-25'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-11-20..2026-12-20 next 2026-12-20 refunded`,
+            'the dates stay as before extensions; the period is marked refunded',
+          ],
+        ]);
+      }),
+  },
+  {
+    // B1: P = 7 Dec; the renewal credited on 21 Dec, when quarantine starts, counts from
+    // the charge. The one credited the day before stacks onto P.
+    name: 'refund dates: a renewal credited once quarantine has begun counts from the charge',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-07'));
+        await query(SET_STATUS(PAST_DUE));
+        const id = (
+          await query(
+            `SELECT id FROM payments WHERE "externalUserId" = '${BUYER}'`,
+          )
+        ).trim();
+
+        await run(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            advanceLocked(makePaymentRepo(sql), 'ord_renew')(
+              id,
+              'P28D',
+              new Date('2026-12-21T00:00:00Z'),
+              isLive,
+            ),
+          ),
+        );
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${ACTIVE} 2026-12-21..2027-01-18 next 2027-01-18`,
+            'from the charge, not from 7 Dec',
+          ],
+          [
+            `SELECT x."orderRef" || ' ' || to_char(x."endBefore" AT TIME ZONE 'UTC', 'YYYY-MM-DD') || ' ' || (p."currentExtensionId" = x.id) FROM payment_extensions x JOIN payments p ON p.id = x."paymentId" WHERE x."orderRef" = 'ord_renew'`,
+            'ord_renew 2026-12-07 true',
+            'the renewal is recorded with the end it moved from, and is current',
+          ],
+        ]);
+      }),
+  },
+];
+
 export const refundScenarios: readonly EffectScenario[] = [
+  ...refundDateScenarios,
   {
     name: 'refund: Approved then Refunded callbacks emit one event of each name',
     run: ({ config, query }) =>

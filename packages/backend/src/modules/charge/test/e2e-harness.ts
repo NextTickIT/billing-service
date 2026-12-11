@@ -13,6 +13,7 @@ import {
   Effect,
   Logger,
   type ManagedRuntime,
+  Clock,
   Schema,
 } from 'effect';
 
@@ -290,6 +291,28 @@ export const withWorker = async (
     await runtime.dispose();
   }
 };
+
+/**
+ * Run `effect` with the clock reading `at`: a scheduler tick on its rows' due date, not on
+ * the day the suite runs — a renewal credited once quarantine has begun counts from the
+ * charge (docs/35), so a fixture's dates must be "now" for it.
+ */
+export const onDate =
+  (at: Date) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(Effect.clock, (real) =>
+      effect.pipe(
+        Effect.withClock<Clock.Clock>({
+          [Clock.ClockTypeId]: Clock.ClockTypeId,
+          unsafeCurrentTimeMillis: () => at.getTime(),
+          currentTimeMillis: Effect.succeed(at.getTime()),
+          unsafeCurrentTimeNanos: () => BigInt(at.getTime()) * 1_000_000n,
+          currentTimeNanos: Effect.succeed(BigInt(at.getTime()) * 1_000_000n),
+          // Sleeps stay real: only the date the tick reads is fixed.
+          sleep: (duration) => real.sleep(duration),
+        }),
+      ),
+    );
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;

@@ -1,85 +1,95 @@
 import { describe, expect, it } from 'vitest';
 
-import { refundRevert } from '@/modules/payment/domain.js';
+import { refundRevert, type RefundTarget } from '@/modules/payment/domain.js';
 
 /*
  * What a refund does to the payment it reverses (OPERATOR 2026-12-11): the extension that
- * money bought is taken back, so the payment ends where it ended before that payment and
+ * order bought is taken back, so the payment ends where it ended before that order and
  * the next charge falls there. When nothing paid remains at the refund moment, the
- * payment lapses from that moment. Only the latest extension is taken back; a refund of
- * an older charge leaves the payment as it is.
+ * payment lapses from that moment. Only the extension that bought the current end is
+ * taken back — decided by which extension it is, never by comparing dates; a refund of
+ * any other order leaves the payment as it is.
  */
 
 const at = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 
+const target = (overrides: Partial<RefundTarget>): RefundTarget => ({
+  currentExtensionId: 'ext-b',
+  extensionId: 'ext-b',
+  endBefore: at('2026-12-20'),
+  previousExtensionId: 'ext-a',
+  legacyCurrent: false,
+  ...overrides,
+});
+
 const cases: {
   role: string;
-  currentEnd: Date;
-  refundedEnd: Date | null;
-  previousEnd: Date | null;
+  target: RefundTarget;
   refundAt: Date;
   expected: ReturnType<typeof refundRevert>;
 }[] = [
   {
-    role: 'an early renewal refunded with days left returns to the old date, still active',
-    currentEnd: at('2027-01-17'),
-    refundedEnd: at('2027-01-17'),
-    previousEnd: at('2026-12-20'),
+    role: 'the current extension refunded with days left returns to the end before it',
+    target: target({}),
     refundAt: at('2026-12-16'),
-    expected: { kind: 'restore', end: at('2026-12-20') },
+    expected: {
+      kind: 'restore',
+      end: at('2026-12-20'),
+      currentExtensionId: 'ext-a',
+    },
   },
   {
-    role: 'the only period refunded lapses from the refund',
-    currentEnd: at('2027-01-17'),
-    refundedEnd: at('2027-01-17'),
-    previousEnd: null,
+    role: 'the order that created the payment refunded lapses from the refund',
+    target: target({ endBefore: null, previousExtensionId: null }),
     refundAt: at('2026-12-16'),
     expected: { kind: 'lapse', at: at('2026-12-16') },
   },
   {
-    role: 'a restored date already passed lapses from the refund',
-    currentEnd: at('2027-01-17'),
-    refundedEnd: at('2027-01-17'),
-    previousEnd: at('2026-12-20'),
+    role: 'an end before it already passed lapses from the refund',
+    target: target({}),
     refundAt: at('2026-12-22'),
     expected: { kind: 'lapse', at: at('2026-12-22') },
   },
   {
-    role: 'a restored date equal to the refund moment lapses',
-    currentEnd: at('2027-01-17'),
-    refundedEnd: at('2027-01-17'),
-    previousEnd: at('2026-12-20'),
+    role: 'an end before it equal to the refund moment lapses',
+    target: target({}),
     refundAt: at('2026-12-20'),
     expected: { kind: 'lapse', at: at('2026-12-20') },
   },
   {
-    role: 'a refund of an older charge, with a later extension on top, changes nothing',
-    currentEnd: at('2027-02-14'),
-    refundedEnd: at('2027-01-17'),
-    previousEnd: at('2026-12-20'),
+    role: 'a refund of an order a newer payment stacked on changes nothing',
+    target: target({ currentExtensionId: 'ext-c' }),
     refundAt: at('2026-12-16'),
     expected: { kind: 'none' },
   },
   {
-    role: 'a refund of a success that reported no window changes nothing',
-    currentEnd: at('2027-01-17'),
-    refundedEnd: null,
-    previousEnd: at('2026-12-20'),
+    role: 'a refund of an order after a refund lapsed the payment changes nothing',
+    target: target({ currentExtensionId: null }),
+    refundAt: at('2026-12-16'),
+    expected: { kind: 'none' },
+  },
+  {
+    role: 'an order from before extensions that bought the current end only marks it refunded',
+    target: target({
+      currentExtensionId: null,
+      extensionId: null,
+      legacyCurrent: true,
+    }),
+    refundAt: at('2026-12-16'),
+    expected: { kind: 'legacy' },
+  },
+  {
+    role: 'an order from before extensions that did not buy the current end changes nothing',
+    target: target({ extensionId: null, legacyCurrent: false }),
     refundAt: at('2026-12-16'),
     expected: { kind: 'none' },
   },
 ];
 
 describe('refundRevert', () => {
-  it.each(cases)(
-    '$role',
-    ({ currentEnd, refundedEnd, previousEnd, refundAt, expected }) => {
-      const decision = refundRevert(
-        { currentEnd, refundedEnd, previousEnd },
-        refundAt,
-      );
+  it.each(cases)('$role', ({ target: t, refundAt, expected }) => {
+    const decision = refundRevert(t, refundAt);
 
-      expect(decision).toEqual(expected);
-    },
-  );
+    expect(decision).toEqual(expected);
+  });
 });

@@ -48,6 +48,7 @@ import {
 import type { CheckoutRepo } from '@/modules/checkout/data-access.js';
 import { makeCheckoutApplier } from '@/modules/checkout/domain.js';
 import type { PaymentRepo } from '@/modules/payment/data-access.js';
+import type { RefundTarget } from '@/modules/payment/domain.js';
 import { normalizeCallback } from '@/modules/wayforpay/callback.js';
 import type { ApprovalLookup } from '@/modules/charge/contracts.js';
 
@@ -123,16 +124,17 @@ interface FakeRows {
   readonly resolved: Set<string>;
   /** Event ids the outbox holds; the refund tests' publish writes it. */
   readonly stored: Set<string>;
-  /** The payments a refund may revert, by id: their dates around the refunded success,
-   * and whether a refund lapsed them. */
+  /** The payments a refund may revert, by id: the extension `orderRef` recorded and the
+   * current one (`target`), the end, and what a refund wrote. */
   readonly paymentPeriods: Map<string, FakePaymentPeriod>;
 }
 
 interface FakePaymentPeriod {
+  readonly orderRef: string;
+  readonly target: RefundTarget;
   readonly currentEnd: Date;
-  readonly refundedEnd: Date | null;
-  readonly previousEnd: Date | null;
   readonly lapsed: boolean;
+  readonly refunded: boolean;
 }
 
 /** The fake's answer to `findSettledOriginal`, ordered as the query is: the order's
@@ -235,24 +237,55 @@ const fakeQuarantineOps = (
     ),
 });
 
-/** The fake's refund revert: the payment dates it holds, moved as the UPDATE moves them —
- * only while the payment still ends where the facts were read. */
+/** What each refund revert writes onto the fake's payment, as the UPDATE writes it. */
+const revertWrites = {
+  legacy: (period: FakePaymentPeriod) => ({ ...period, refunded: true }),
+  restore: (period: FakePaymentPeriod, end: Date, current: string | null) => ({
+    ...period,
+    currentEnd: end,
+    target: { ...period.target, currentExtensionId: current },
+  }),
+  lapse: (period: FakePaymentPeriod, at: Date) => ({
+    ...period,
+    currentEnd: at,
+    lapsed: true,
+    refunded: true,
+    target: { ...period.target, currentExtensionId: null },
+  }),
+};
+
+/** The fake's refund revert: the target of the payment it holds — no extension for an
+ * order other than the one it recorded — and the writes of `applyRefundRevert`. */
 const fakeRefundRevertOps = (
   rows: FakeRows,
-): Pick<ChargeRepo, 'refundedPeriodFacts' | 'applyRefundRevert'> => ({
-  refundedPeriodFacts: (paymentId) =>
-    Effect.sync(() => Option.fromNullable(rows.paymentPeriods.get(paymentId))),
-  applyRefundRevert: (paymentId, expectedEnd, revert) =>
+): Pick<ChargeRepo, 'lockRefundTarget' | 'applyRefundRevert'> => ({
+  lockRefundTarget: (paymentId, orderRef) =>
+    Effect.sync(() =>
+      Option.fromNullable(rows.paymentPeriods.get(paymentId)).pipe(
+        Option.map((period) =>
+          period.orderRef === orderRef
+            ? period.target
+            : { ...period.target, extensionId: null },
+        ),
+      ),
+    ),
+  applyRefundRevert: (paymentId, revert) =>
     Effect.sync(() => {
       const period = rows.paymentPeriods.get(paymentId);
-      if (period?.currentEnd.getTime() !== expectedEnd.getTime()) {
+      if (period === undefined) {
         return;
       }
       rows.paymentPeriods.set(
         paymentId,
-        revert.kind === 'restore'
-          ? { ...period, currentEnd: revert.end }
-          : { ...period, currentEnd: revert.at, lapsed: true },
+        revert.kind === 'legacy'
+          ? revertWrites.legacy(period)
+          : revert.kind === 'restore'
+            ? revertWrites.restore(
+                period,
+                revert.end,
+                revert.currentExtensionId,
+              )
+            : revertWrites.lapse(period, revert.at),
       );
     }),
 });
@@ -1924,36 +1957,64 @@ it.effect(
 
 const day = (iso: string) => new Date(`${iso}T00:00:00Z`);
 
+const refundTarget = (over: Partial<RefundTarget> = {}): RefundTarget => ({
+  currentExtensionId: 'ext-2',
+  extensionId: 'ext-2',
+  endBefore: day('2026-09-20'),
+  previousExtensionId: 'ext-1',
+  legacyCurrent: false,
+  ...over,
+});
+
+const paymentPeriod = (
+  over: Partial<FakePaymentPeriod> = {},
+): FakePaymentPeriod => ({
+  orderRef: 'ref-1',
+  target: refundTarget(),
+  currentEnd: day('2026-10-04'),
+  lapsed: false,
+  refunded: false,
+  ...over,
+});
+
 const refundRevertCases = [
   {
-    role: 'an early renewal refunded with days left: back to the old date, still active',
-    period: {
-      currentEnd: day('2026-10-04'),
-      refundedEnd: day('2026-10-04'),
-      previousEnd: day('2026-09-20'),
+    role: 'the current extension refunded with days left: back to the end before it, still active',
+    period: paymentPeriod(),
+    expected: {
+      currentEnd: day('2026-09-20'),
       lapsed: false,
+      target: refundTarget({ currentExtensionId: 'ext-1' }),
     },
-    expected: { currentEnd: day('2026-09-20'), lapsed: false },
   },
   {
-    role: 'the only period refunded: lapsed from the refund moment',
-    period: {
-      currentEnd: day('2026-10-04'),
-      refundedEnd: day('2026-10-04'),
-      previousEnd: null,
-      lapsed: false,
+    role: 'the order that created the payment refunded: lapsed from the refund moment',
+    period: paymentPeriod({ target: refundTarget({ endBefore: null }) }),
+    expected: {
+      currentEnd: refundCharge('x').occurredAt,
+      lapsed: true,
+      refunded: true,
     },
-    expected: { currentEnd: refundCharge('x').occurredAt, lapsed: true },
   },
   {
-    role: 'an older charge refunded under a later extension: unchanged',
-    period: {
-      currentEnd: day('2026-11-01'),
-      refundedEnd: day('2026-10-04'),
-      previousEnd: day('2026-09-20'),
-      lapsed: false,
-    },
-    expected: { currentEnd: day('2026-11-01'), lapsed: false },
+    role: 'an order a newer payment stacked on refunded: unchanged',
+    period: paymentPeriod({
+      target: refundTarget({ currentExtensionId: 'ext-3' }),
+    }),
+    expected: { currentEnd: day('2026-10-04'), lapsed: false, refunded: false },
+  },
+  {
+    role: 'another order of the payment refunded: unchanged',
+    period: paymentPeriod({ orderRef: 'ref-other' }),
+    expected: { currentEnd: day('2026-10-04'), lapsed: false, refunded: false },
+  },
+  {
+    role: 'an order from before extensions that bought the current end: marked refunded, dates kept',
+    period: paymentPeriod({
+      orderRef: 'ref-other',
+      target: refundTarget({ currentExtensionId: null, legacyCurrent: true }),
+    }),
+    expected: { currentEnd: day('2026-10-04'), lapsed: false, refunded: true },
   },
 ];
 
@@ -1974,30 +2035,25 @@ describe('a refund takes back the time its money bought', () => {
     }),
   );
 
-  it.effect('a second copy of the same refund takes nothing more back', () =>
-    Effect.gen(function* () {
-      const fake = makeFakeRepo();
-      fake.paymentPeriods.set('pay_1', {
-        currentEnd: day('2026-10-04'),
-        refundedEnd: day('2026-10-04'),
-        previousEnd: day('2026-09-20'),
-        lapsed: false,
-      });
-      const { deps } = refundDeps(fake);
-      yield* settleOriginal(fake, buyerPaid);
-      yield* handleChargeEvent(deps)(
-        encoded(refundCharge('w4pcb:ref-1|Refunded')),
-      );
+  it.effect(
+    'a copy of a refund the outbox already holds takes nothing back',
+    () =>
+      Effect.gen(function* () {
+        const fake = makeFakeRepo();
+        fake.paymentPeriods.set('pay_1', paymentPeriod());
+        fake.stored.add(expectedRefundId);
+        const { deps } = refundDeps(fake);
+        yield* settleOriginal(fake, buyerPaid);
 
-      yield* handleChargeEvent(deps)(
-        encoded(refundCharge('w4p:ref-1|REFUND|copy')),
-      );
+        yield* handleChargeEvent(deps)(
+          encoded(refundCharge('w4p:ref-1|REFUND|copy')),
+        );
 
-      expect(fake.paymentPeriods.get('pay_1')).toMatchObject({
-        currentEnd: day('2026-09-20'),
-        lapsed: false,
-      });
-    }),
+        expect(fake.paymentPeriods.get('pay_1')).toMatchObject({
+          currentEnd: day('2026-10-04'),
+          lapsed: false,
+        });
+      }),
   );
 });
 
@@ -2478,6 +2534,9 @@ const settlingRepos = (row: Payment) => {
       }),
     advanceAfterSuccess: () => Effect.void,
     markFirstMoney: () => Effect.void,
+    resumeFacts: () =>
+      Effect.succeed({ refunded: false, unpaidCardCheck: false }),
+    recordExtension: () => Effect.void,
     updateToken: () => Effect.void,
     setMethod: () => Effect.void,
     clearToken: () => Effect.void,
@@ -2527,10 +2586,11 @@ it.effect(
     Effect.gen(function* () {
       const h = harness(cardChangeMatch(true), settlingRepos(owingRow));
 
-      // Paid after the Jan 1 end: the credited window starts at that end.
+      // Paid after the Jan 1 end, before quarantine (end + 14 d): the credited window
+      // starts at that end.
       yield* h.run({
         ...encodedPayload('cca'),
-        occurredAt: '2026-01-20T00:00:00.000Z',
+        occurredAt: '2026-01-10T00:00:00.000Z',
       });
 
       expect(successPayload(h.events)).toMatchObject({
