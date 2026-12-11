@@ -186,61 +186,61 @@ const beforeQuarantine = (end: Date, paidAt: Date): boolean =>
   paidAt.getTime() < end.getTime() + LATE_CHECKOUT_WINDOW_MS;
 
 /**
- * The payment a new recurring checkout may resume (OPERATOR 2026-12-11): the payer's
- * recurring one holding the real paid-until — the latest end, not the newest row, so a
- * row created later and closed early (a campaign purchase cancelled for an offer) never
- * shadows it — when it is over: its renewal failed unpaid, or it was cancelled (paying
- * again counts as withdrawing the cancel), and the payment lands before its end plus
- * grace and past due. Undefined otherwise: quarantine, or nothing to resume.
+ * The payer's recurring rows holding the real paid-until: the latest end, not the newest
+ * row, so a row created later and closed early (a campaign purchase cancelled for an
+ * offer) never shadows it. Several when ends tie (newest first); empty when none.
  */
-export const resumableLapse = (
-  payments: readonly Payment[],
-  paidAt: Date,
-): Payment | undefined => {
-  const previous = payments
-    .filter((p) => p.recurring)
-    .reduce<Payment | undefined>(
-      (latest, p) =>
-        latest === undefined ||
-        p.currentPeriodEnd.getTime() > latest.currentPeriodEnd.getTime()
-          ? p
-          : latest,
-      undefined,
-    );
-  return previous !== undefined &&
-    (previous.status === PaymentStatus.RenewalFailed ||
-      previous.status === PaymentStatus.Cancelled) &&
-    beforeQuarantine(previous.currentPeriodEnd, paidAt)
-    ? previous
-    : undefined;
+const latestEnding = (payments: readonly Payment[]): readonly Payment[] => {
+  const recurring = payments.filter((p) => p.recurring);
+  const end = Math.max(...recurring.map((p) => p.currentPeriodEnd.getTime()));
+  return recurring.filter((p) => p.currentPeriodEnd.getTime() === end);
 };
 
 /**
- * Where a new recurring checkout starts: the resumable lapse's old end, so a late payer
- * keeps the cadence the CRM counts (paid 17 Dec on a 7 Dec end → next charge 4 Jan, not
- * 14 Jan); null (from the payment) when there is none, when the period that ended there
- * was refunded (refunded time never resumes), or when that end was only a card check's
- * promise — the payer was paid elsewhere, billing never took their money.
+ * Whether a new recurring checkout may resume `row` (OPERATOR 2026-12-11): it is over —
+ * its renewal failed unpaid, or it was cancelled (paying again counts as withdrawing the
+ * cancel) — and the payment lands before its end plus grace and past due (quarantine not
+ * begun).
+ */
+const resumable = (row: Payment, paidAt: Date): boolean =>
+  (row.status === PaymentStatus.RenewalFailed ||
+    row.status === PaymentStatus.Cancelled) &&
+  beforeQuarantine(row.currentPeriodEnd, paidAt);
+
+/**
+ * Where a new recurring checkout starts: the old end of the row holding the real
+ * paid-until, when that row is resumable, so a late payer keeps the cadence the CRM
+ * counts (paid 17 Dec on a 7 Dec end → next charge 4 Jan, not 14 Jan). Null (from the
+ * payment) when there is none, when the period that ended there was refunded (refunded
+ * time never resumes), or when that end was only a card check's promise — the payer was
+ * paid elsewhere, billing never took their money. On a tied end a row that took money
+ * outranks an unpaid card check, so the promise never hides the paid row.
  */
 const lateCheckoutAnchor = (
   repo: PaymentRepo,
   params: ApplyPaymentParams,
 ): Effect.Effect<Date | null, SqlError.SqlError> =>
   repo.findByExternalUser(params.externalUserId).pipe(
-    Effect.map((history) => resumableLapse(history, params.paidAt)),
-    Effect.flatMap((lapse) =>
-      lapse === undefined
-        ? Effect.succeed(null)
-        : repo
-            .resumeFacts(lapse.id)
-            .pipe(
-              Effect.map((facts) =>
-                facts.refunded || facts.unpaidCardCheck
-                  ? null
-                  : lapse.currentPeriodEnd,
-              ),
-            ),
+    Effect.flatMap((history) =>
+      Effect.forEach(latestEnding(history), (row) =>
+        repo.resumeFacts(row.id).pipe(
+          Effect.map((facts) => ({
+            row,
+            paid: !facts.unpaidCardCheck,
+            refunded: facts.refunded,
+          })),
+        ),
+      ),
     ),
+    Effect.map((tied) => {
+      const holder = tied.find((t) => t.paid) ?? tied[0];
+      return holder !== undefined &&
+        holder.paid &&
+        !holder.refunded &&
+        resumable(holder.row, params.paidAt)
+        ? holder.row.currentPeriodEnd
+        : null;
+    }),
   );
 
 /**
@@ -675,7 +675,7 @@ export interface AdvancedPeriod extends AdvanceAnchor {
  * a payment records `moneyRef` as its first money.
  */
 export const advanceLocked =
-  (repo: PaymentRepo, moneyRef: string, keepCancelFrom: Date | null = null) =>
+  (repo: PaymentRepo, moneyRef: string, keepCancel = false) =>
   (
     id: string,
     period: string,
@@ -690,7 +690,7 @@ export const advanceLocked =
         }
         const credited = yield* creditOnto(repo, locked.value, period, at);
         const anchors = credited.anchors;
-        yield* repo.advanceAfterSuccess(id, anchors, keepCancelFrom);
+        yield* repo.advanceAfterSuccess(id, anchors, keepCancel);
         yield* repo.recordExtension(id, {
           orderRef: moneyRef,
           endBefore: credited.endBefore,

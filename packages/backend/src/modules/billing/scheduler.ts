@@ -318,9 +318,9 @@ const recordApproved = (
   deps
     .claimAdvance(orderReference)(
       Effect.gen(function* () {
-        // Our own auto-charge: a cancel stamped since it started stays (the client's
-        // last act was cancelling); the charge only started on a row with none.
-        const advanced = yield* advanceLocked(deps.subs, orderReference, now)(
+        // Our own auto-charge only starts on a row with no cancel, so any cancel here
+        // arrived while it was in flight: it stays (the client's last act was cancelling).
+        const advanced = yield* advanceLocked(deps.subs, orderReference, true)(
           sub.id,
           sub.period,
           now,

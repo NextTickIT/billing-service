@@ -239,6 +239,17 @@ const lapseCases: {
     expectedEnd: '2027-01-04T00:00:00.000Z',
   },
   {
+    role: 'whose newer unpaid card check ends on the same day as the paid cancelled row extends from the paid row',
+    history: [
+      makePayment({ id: 'sub_card_check', firstFailureAt: null }),
+      cancelled(),
+    ],
+    facts: { sub_card_check: { refunded: false, unpaidCardCheck: true } },
+    paidAt: '2026-12-17T09:00:00.000Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
+  },
+  {
     role: 'with only a one-time payment before counts from the payment',
     history: [makePayment({ recurring: false })],
     paidAt: '2026-12-10T12:00:00.000Z',

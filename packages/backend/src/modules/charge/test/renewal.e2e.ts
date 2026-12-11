@@ -162,8 +162,8 @@ const schedulerAdvance = (
   sub: Payment,
 ) =>
   ledgerClaimAdvance(sql)(orderReferenceOf(sub))(
-    // Charged on its due date, as the scheduler does; a cancel stamped since stays.
-    advanceLocked(subs, orderReferenceOf(sub), sub.nextPaymentDate)(
+    // Charged on its due date, as the scheduler does; any cancel present stays.
+    advanceLocked(subs, orderReferenceOf(sub), true)(
       sub.id,
       sub.period,
       sub.nextPaymentDate,
@@ -2103,6 +2103,54 @@ const schedulerKeepsLateCancel: EffectScenario = {
     }),
 };
 
+/** A WFP client whose charge records the client's cancel of `subId` (as the CRM's cancel
+ * would land mid-charge), then approves. */
+const cancellingMidCharge = (
+  subs: PaymentRepo,
+  subId: string,
+): SchedulerDeps['client'] => ({
+  charge: (input) =>
+    subs
+      .requestCancel(subId)
+      .pipe(Effect.orDie, Effect.andThen(approving.charge(input))),
+});
+
+const tickKeepsCancelStampedMidCharge: EffectScenario = {
+  // AGENT decision 2026-12-11 via the real tick: the row had no cancel when the charge
+  // started (else no charge), so a cancel present at the credit arrived in flight; the
+  // credit keeps it, whatever its stamp says against the tick's clock.
+  name: 'renewal: a scheduler tick whose charge sees the client cancel mid-flight credits the period and keeps the cancel',
+  run: ({ config }) =>
+    withWorker(config, async (run) => {
+      const settled = await run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const subs = makePaymentRepo(sql);
+          const sub = yield* seedSub(subs, {
+            externalUserId: 'sp:cancel-tick',
+            end: CANCEL_END,
+          });
+          yield* tick({ client: cancellingMidCharge(subs, sub.id) }).pipe(
+            onDate(CANCEL_END),
+          );
+          return yield* current(subs, sub.id);
+        }),
+      );
+
+      assert.notEqual(settled.cancelRequestedAt, null, 'the cancel stays');
+      assert.equal(
+        settled.status,
+        PaymentStatus.Active,
+        'active until its end',
+      );
+      assert.equal(
+        settled.currentPeriodEnd.toISOString(),
+        RESUMED_END,
+        'the charged period is credited',
+      );
+    }),
+};
+
 const clientPaymentWithdrawsCancel: EffectScenario = {
   // OPERATOR 2026-12-11: the client paying before P + 14 d after a cancel counts from P and
   // withdraws the cancel; the next due date is then charged, not lapsed.
@@ -2142,6 +2190,7 @@ const clientPaymentWithdrawsCancel: EffectScenario = {
 
 export const renewalScenarios: readonly EffectScenario[] = [
   schedulerKeepsLateCancel,
+  tickKeepsCancelStampedMidCharge,
   clientPaymentWithdrawsCancel,
   t15FailureInjection,
   t16BarrierSchedulerAdvance,
