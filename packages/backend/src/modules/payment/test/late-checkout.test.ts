@@ -362,24 +362,52 @@ describe('a card check after an unpaid lapse', () => {
 
 /*
  * A future `startsAt` is a planned first start: the CRM's WayForPay migration sets it to
- * the payer's legacy paid-until (the only caller that sets one). Before P + 14 d the
- * resumed P wins over it; at or after, nothing is resumed and the planned start stands.
+ * the payer's legacy paid-until (the only caller that sets one). Before P + 14 d the later
+ * of the resumed P and the planned start wins (paid time is never cut); at or after,
+ * nothing is resumed and the planned start stands.
  */
 const plannedStartCases: {
   role: string;
+  history: Payment[];
+  facts?: Record<string, ResumeFacts>;
   paidAt: string;
+  startsAt: string;
   expectedStart: string;
   expectedEnd: string;
 }[] = [
   {
-    role: 'before quarantine resumes the old paid-until, not the planned start',
+    role: 'before quarantine, planned later than the old paid-until, starts at the planned start',
+    history: [makePayment()],
     paidAt: '2026-12-17T09:00:00.000Z',
-    expectedStart: '2026-12-07T00:00:00.000Z',
-    expectedEnd: '2027-01-04T00:00:00.000Z',
+    startsAt: '2026-12-25T00:00:00.000Z',
+    expectedStart: '2026-12-25T00:00:00.000Z',
+    expectedEnd: '2027-01-22T00:00:00.000Z',
+  },
+  {
+    role: 'before quarantine, planned earlier than the old paid-until, resumes the old paid-until',
+    history: [cancelled({ currentPeriodEnd: at('2026-12-20T00:00:00.000Z') })],
+    paidAt: '2026-12-10T12:00:00.000Z',
+    startsAt: '2026-12-15T00:00:00.000Z',
+    expectedStart: '2026-12-20T00:00:00.000Z',
+    expectedEnd: '2027-01-17T00:00:00.000Z',
+  },
+  {
+    role: 'whose unpaid card check ties with the paid cancelled row, planned later, starts at the planned start',
+    history: [
+      makePayment({ id: 'sub_card_check', firstFailureAt: null }),
+      cancelled(),
+    ],
+    facts: { sub_card_check: { refunded: false, unpaidCardCheck: true } },
+    paidAt: '2026-12-17T09:00:00.000Z',
+    startsAt: '2026-12-25T00:00:00.000Z',
+    expectedStart: '2026-12-25T00:00:00.000Z',
+    expectedEnd: '2027-01-22T00:00:00.000Z',
   },
   {
     role: 'exactly when quarantine starts keeps the planned start',
+    history: [makePayment()],
     paidAt: '2026-12-21T00:00:00.000Z',
+    startsAt: '2026-12-25T00:00:00.000Z',
     expectedStart: '2026-12-25T00:00:00.000Z',
     expectedEnd: '2027-01-22T00:00:00.000Z',
   },
@@ -388,13 +416,13 @@ const plannedStartCases: {
 describe('a checkout with a future planned start after an unpaid lapse', () => {
   it.each(plannedStartCases)(
     '$role',
-    ({ paidAt, expectedStart, expectedEnd }) => {
-      const { repo } = repoWith([makePayment()]);
+    ({ history, facts, paidAt, startsAt, expectedStart, expectedEnd }) => {
+      const { repo } = repoWith(history, facts);
 
       const result = Effect.runSync(
         createOrExtend(repo)({
           ...makeCheckout(paidAt),
-          startsAt: at('2026-12-25T00:00:00.000Z'),
+          startsAt: at(startsAt),
         }),
       );
 

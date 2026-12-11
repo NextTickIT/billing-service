@@ -2076,49 +2076,27 @@ const clientArrears = (
     isLive,
   );
 
-const schedulerKeepsLateCancel: EffectScenario = {
-  // AGENT decision 2026-12-11: a cancel stamped while our own auto-charge was in flight
-  // stays — the client's last act was cancelling. They keep the time the charge paid for
-  // (from the old paid-until, before P + 14 d) and lapse at its end.
-  name: 'renewal: a cancel stamped while the scheduled charge was in flight stays; the paid time counts from the old paid-until',
-  run: ({ config }) =>
-    withWorker(config, async (run) => {
-      const settled = await run(
-        creditCancelled('sp:cancel-inflight', (sql, subs, sub) =>
-          schedulerAdvance(sql, subs, sub),
-        ),
-      );
-
-      assert.notEqual(settled.cancelRequestedAt, null, 'the cancel stays');
-      assert.equal(
-        settled.status,
-        PaymentStatus.Active,
-        'active until its end',
-      );
-      assert.equal(
-        settled.currentPeriodEnd.toISOString(),
-        RESUMED_END,
-        'stacked on the old paid-until',
-      );
-    }),
-};
+/** A cancel stamp fixed a day before the tick's due date: recorded during the charge, yet
+ * older than the moment the charge started by the tick's clock. */
+const MID_CHARGE_CANCEL = '2026-12-06T00:00:00.000Z';
 
 /** A WFP client whose charge records the client's cancel of `subId` (as the CRM's cancel
- * would land mid-charge), then approves. */
+ * would land mid-charge) at `MID_CHARGE_CANCEL`, then approves. */
 const cancellingMidCharge = (
-  subs: PaymentRepo,
+  sql: SqlClient.SqlClient,
   subId: string,
 ): SchedulerDeps['client'] => ({
   charge: (input) =>
-    subs
-      .requestCancel(subId)
-      .pipe(Effect.orDie, Effect.andThen(approving.charge(input))),
+    sql`UPDATE payments SET "cancelRequestedAt" = ${new Date(MID_CHARGE_CANCEL)} WHERE id = ${subId}`.pipe(
+      Effect.orDie,
+      Effect.andThen(approving.charge(input)),
+    ),
 });
 
 const tickKeepsCancelStampedMidCharge: EffectScenario = {
   // AGENT decision 2026-12-11 via the real tick: the row had no cancel when the charge
   // started (else no charge), so a cancel present at the credit arrived in flight; the
-  // credit keeps it, whatever its stamp says against the tick's clock.
+  // credit keeps it, whatever its stamp says against the tick's clock (here a day older).
   name: 'renewal: a scheduler tick whose charge sees the client cancel mid-flight credits the period and keeps the cancel',
   run: ({ config }) =>
     withWorker(config, async (run) => {
@@ -2130,14 +2108,18 @@ const tickKeepsCancelStampedMidCharge: EffectScenario = {
             externalUserId: 'sp:cancel-tick',
             end: CANCEL_END,
           });
-          yield* tick({ client: cancellingMidCharge(subs, sub.id) }).pipe(
+          yield* tick({ client: cancellingMidCharge(sql, sub.id) }).pipe(
             onDate(CANCEL_END),
           );
           return yield* current(subs, sub.id);
         }),
       );
 
-      assert.notEqual(settled.cancelRequestedAt, null, 'the cancel stays');
+      assert.equal(
+        settled.cancelRequestedAt?.toISOString(),
+        MID_CHARGE_CANCEL,
+        'the cancel stays',
+      );
       assert.equal(
         settled.status,
         PaymentStatus.Active,
@@ -2189,7 +2171,6 @@ const clientPaymentWithdrawsCancel: EffectScenario = {
 };
 
 export const renewalScenarios: readonly EffectScenario[] = [
-  schedulerKeepsLateCancel,
   tickKeepsCancelStampedMidCharge,
   clientPaymentWithdrawsCancel,
   t15FailureInjection,

@@ -138,6 +138,24 @@ interface PeriodAnchors {
 const paidLength = (params: ApplyPaymentParams): string =>
   scalePeriod(params.period, params.cycles ?? 1);
 
+/**
+ * Where a paid period starts: the payment, or the resumed old end (`lateCheckoutAnchor`),
+ * moved to a future `startsAt` (the payer's legacy paid-until) when that is later, so paid
+ * time is never cut (OPERATOR 2026-12-11). A `startsAt` already past (a late settlement)
+ * never backdates the period.
+ */
+const periodStart = (
+  params: ApplyPaymentParams,
+  resumeFrom: Date | null,
+): Date => {
+  const base = resumeFrom ?? params.paidAt;
+  return params.startsAt != null &&
+    params.startsAt.getTime() > params.paidAt.getTime() &&
+    params.startsAt.getTime() > base.getTime()
+    ? params.startsAt
+    : base;
+};
+
 export const periodAnchors = (
   params: ApplyPaymentParams,
   resumeFrom: Date | null = null,
@@ -151,16 +169,7 @@ export const periodAnchors = (
       nextPaymentDate: params.startsAt,
     };
   }
-  // A payment that arrives after `startsAt` (a late settlement) never backdates the
-  // period: the buyer gets the full time they paid for from the moment they paid. A
-  // payment that resumes a lapsed subscription (`lateCheckoutAnchor`) keeps the old
-  // cadence instead, whatever `startsAt` says.
-  const start =
-    resumeFrom ??
-    (params.startsAt != null &&
-    params.startsAt.getTime() > params.paidAt.getTime()
-      ? params.startsAt
-      : params.paidAt);
+  const start = periodStart(params, resumeFrom);
   const paidThrough = addPeriod(start, paidLength(params));
   // A promo grants free time ON TOP of the paid period, once: it pushes the paid-through
   // anchor further, and the next charge date derives from that anchor — so the bonus
