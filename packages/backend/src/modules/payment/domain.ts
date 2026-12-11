@@ -8,6 +8,8 @@ import {
   type Payment,
   PaymentMethod,
   PaymentStatus,
+  RENEWAL_GRACE_DAYS,
+  RENEWAL_PAST_DUE_DAYS,
   scalePeriod,
 } from '@billing-service/shared';
 import { Effect, Option } from 'effect';
@@ -132,7 +134,10 @@ interface PeriodAnchors {
   readonly nextPaymentDate: Date;
 }
 
-export const periodAnchors = (params: ApplyPaymentParams): PeriodAnchors => {
+export const periodAnchors = (
+  params: ApplyPaymentParams,
+  resumeFrom: Date | null = null,
+): PeriodAnchors => {
   // A card check bought no period: the payer is paid elsewhere until `startsAt`, where the
   // first charge falls. The "period" between is only the verify instant to that date.
   if (params.firstCharge === 'card_check' && params.startsAt != null) {
@@ -143,12 +148,13 @@ export const periodAnchors = (params: ApplyPaymentParams): PeriodAnchors => {
     };
   }
   // A payment that arrives after `startsAt` (a late settlement) never backdates the
-  // period: the buyer gets the full time they paid for from the moment they paid.
+  // period: the buyer gets the full time they paid for from the moment they paid — unless
+  // it resumes a lapsed subscription (`lateCheckoutAnchor`), which keeps the old cadence.
+  const base = resumeFrom ?? params.paidAt;
   const start =
-    params.startsAt != null &&
-    params.startsAt.getTime() > params.paidAt.getTime()
+    params.startsAt != null && params.startsAt.getTime() > base.getTime()
       ? params.startsAt
-      : params.paidAt;
+      : base;
   const paidThrough = addPeriod(
     start,
     scalePeriod(params.period, params.cycles ?? 1),
@@ -167,6 +173,30 @@ export const periodAnchors = (params: ApplyPaymentParams): PeriodAnchors => {
     currentPeriodEnd,
     nextPaymentDate: currentPeriodEnd,
   };
+};
+
+const LATE_CHECKOUT_WINDOW_MS =
+  (RENEWAL_GRACE_DAYS + RENEWAL_PAST_DUE_DAYS) * 24 * 60 * 60 * 1000;
+
+/**
+ * Where a new recurring checkout resumes the payer's lapsed subscription (OPERATOR
+ * 2026-12-11): the old paid-through end while the payment lands before it plus grace and
+ * past due, so a late payer keeps the cadence the CRM counts (paid 17 Dec on a 7 Dec end
+ * → next charge 4 Jan, not 14 Jan). Only the newest recurring payment decides, and only
+ * when its renewal failed unpaid: an explicit cancel, or none at all, counts from the
+ * payment (null).
+ */
+export const lateCheckoutAnchor = (
+  payments: readonly Payment[],
+  paidAt: Date,
+): Date | null => {
+  const previous = payments.find((p) => p.recurring);
+  return previous?.status === PaymentStatus.RenewalFailed &&
+    previous.cancelRequestedAt === null &&
+    paidAt.getTime() <
+      previous.currentPeriodEnd.getTime() + LATE_CHECKOUT_WINDOW_MS
+    ? previous.currentPeriodEnd
+    : null;
 };
 
 /** Insert a fresh Payment. A one-time payment stores no reusable token (it is never
@@ -392,8 +422,29 @@ const applyOnce = (
       });
       return prolongedResult(row, stacked, params.metadata, terms);
     }
-    return yield* insertNew(repo)(params, anchors);
+    return yield* insertRecurring(repo, params, anchors);
   });
+
+/** A recurring charge with no live row to stack onto: a fresh row, resuming a lapsed
+ * subscription's cadence when `lateCheckoutAnchor` says so. A card check bought no
+ * period, so it never resumes. */
+const insertRecurring = (
+  repo: PaymentRepo,
+  params: ApplyPaymentParams,
+  anchors: PeriodAnchors,
+): Effect.Effect<ApplyPaymentResult, SqlError.SqlError> =>
+  params.firstCharge === 'card_check'
+    ? insertNew(repo)(params, anchors)
+    : repo
+        .findByExternalUser(params.externalUserId)
+        .pipe(
+          Effect.flatMap((history) =>
+            insertNew(repo)(
+              params,
+              periodAnchors(params, lateCheckoutAnchor(history, params.paidAt)),
+            ),
+          ),
+        );
 
 /** What an advance credited: the anchors it wrote, plus the declaration the row carries
  * and what its next renewal autocharges (an advance rewrites neither), so a succeeded

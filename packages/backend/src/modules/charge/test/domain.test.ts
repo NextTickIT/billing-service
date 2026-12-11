@@ -2349,6 +2349,7 @@ const settlingRepos = (row: Payment) => {
     lockById: () => Effect.succeed(Option.some(row)),
     findById: () => Effect.succeed(Option.some(row)),
     findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
+    findByExternalUser: () => Effect.succeed([row]),
     insert: (
       input: Omit<
         Payment,

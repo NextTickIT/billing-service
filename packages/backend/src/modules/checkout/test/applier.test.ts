@@ -83,6 +83,7 @@ it.effect(
       const subs: PaymentRepo = {
         ...unusedSubs,
         findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
+        findByExternalUser: () => Effect.succeed([]),
         insert: (input) =>
           Effect.sync(() => {
             insertedToken = input.recurringTokenRef;
@@ -543,6 +544,7 @@ it.effect.each([
         findActiveRecurringByExternalUser: () =>
           Effect.succeed(Option.some(dead)),
         lockById: () => Effect.succeed(Option.some(dead)),
+        findByExternalUser: () => Effect.succeed([dead]),
         insert: (input) =>
           Effect.sync(() => {
             inserted = { ...input };

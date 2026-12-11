@@ -114,6 +114,8 @@ const recordingRepo = (existing: Payment | null) => {
   const repo = {
     findActiveRecurringByExternalUser: found,
     lockById: found,
+    findByExternalUser: () =>
+      Effect.succeed(existing === null ? [] : [existing]),
     insert: (input: CreatePayment) =>
       Effect.sync(() => {
         written.push(input);

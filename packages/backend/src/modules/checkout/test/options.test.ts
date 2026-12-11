@@ -337,7 +337,7 @@ const settlementRepos = (row: Payment | null, writes: Writes) => {
     advanceAfterSuccess: unused,
     recordRetry: unused,
     markRenewalFailed: unused,
-    findByExternalUser: unused,
+    findByExternalUser: () => Effect.succeed(row === null ? [] : [row]),
     findByContactName: unused,
     listAll: unused,
     requestCancel: unused,

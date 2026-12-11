@@ -116,6 +116,7 @@ const insertedFor = (promo: CheckoutPromo | null) =>
       ...deadPayments,
       // A brand-new subscriber: nothing to extend, so the applier inserts.
       findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
+      findByExternalUser: () => Effect.succeed([]),
       insert: (input) =>
         Effect.sync(() => {
           inserted = input;
