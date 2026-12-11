@@ -213,17 +213,30 @@ const lapseCases: {
     expectedEnd: '2027-01-07T12:00:00.000Z',
   },
   {
-    role: 'whose newest subscription ended long ago ignores an older one ending at P',
+    role: 'whose newer row was closed early (a campaign row cancelled for an offer) extends from the real paid-until',
     history: [
       cancelled({
-        id: 'sub_newer',
+        id: 'sub_campaign',
         currentPeriodEnd: at('2026-11-01T00:00:00.000Z'),
       }),
       makePayment(),
     ],
     paidAt: '2026-12-10T12:00:00.000Z',
-    expectedStart: '2026-12-10T12:00:00.000Z',
-    expectedEnd: '2027-01-07T12:00:00.000Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
+  },
+  {
+    role: 'whose newer row closed early within its own window still extends from the later real paid-until',
+    history: [
+      cancelled({
+        id: 'sub_campaign',
+        currentPeriodEnd: at('2026-12-01T00:00:00.000Z'),
+      }),
+      makePayment(),
+    ],
+    paidAt: '2026-12-10T12:00:00.000Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
   },
   {
     role: 'with only a one-time payment before counts from the payment',
@@ -334,6 +347,50 @@ describe('a card check after an unpaid lapse', () => {
 
     expect(result.periodStart).toEqual(at('2026-12-17T09:00:00.000Z'));
   });
+});
+
+/*
+ * A future `startsAt` is a planned first start: the CRM's WayForPay migration sets it to
+ * the payer's legacy paid-until (the only caller that sets one). Before P + 14 d the
+ * resumed P wins over it; at or after, nothing is resumed and the planned start stands.
+ */
+const plannedStartCases: {
+  role: string;
+  paidAt: string;
+  expectedStart: string;
+  expectedEnd: string;
+}[] = [
+  {
+    role: 'before quarantine resumes the old paid-until, not the planned start',
+    paidAt: '2026-12-17T09:00:00.000Z',
+    expectedStart: '2026-12-07T00:00:00.000Z',
+    expectedEnd: '2027-01-04T00:00:00.000Z',
+  },
+  {
+    role: 'exactly when quarantine starts keeps the planned start',
+    paidAt: '2026-12-21T00:00:00.000Z',
+    expectedStart: '2026-12-25T00:00:00.000Z',
+    expectedEnd: '2027-01-22T00:00:00.000Z',
+  },
+];
+
+describe('a checkout with a future planned start after an unpaid lapse', () => {
+  it.each(plannedStartCases)(
+    '$role',
+    ({ paidAt, expectedStart, expectedEnd }) => {
+      const { repo } = repoWith([makePayment()]);
+
+      const result = Effect.runSync(
+        createOrExtend(repo)({
+          ...makeCheckout(paidAt),
+          startsAt: at('2026-12-25T00:00:00.000Z'),
+        }),
+      );
+
+      expect(result.periodStart).toEqual(at(expectedStart));
+      expect(result.periodEnd).toEqual(at(expectedEnd));
+    },
+  );
 });
 
 const liveRow = makePayment({

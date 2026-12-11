@@ -187,15 +187,26 @@ const beforeQuarantine = (end: Date, paidAt: Date): boolean =>
 
 /**
  * The payment a new recurring checkout may resume (OPERATOR 2026-12-11): the payer's
- * newest recurring one, when it is over — its renewal failed unpaid, or it was cancelled
- * (paying again counts as withdrawing the cancel) — and the payment lands before its end
- * plus grace and past due. Undefined otherwise: quarantine, or nothing to resume.
+ * recurring one holding the real paid-until — the latest end, not the newest row, so a
+ * row created later and closed early (a campaign purchase cancelled for an offer) never
+ * shadows it — when it is over: its renewal failed unpaid, or it was cancelled (paying
+ * again counts as withdrawing the cancel), and the payment lands before its end plus
+ * grace and past due. Undefined otherwise: quarantine, or nothing to resume.
  */
 export const resumableLapse = (
   payments: readonly Payment[],
   paidAt: Date,
 ): Payment | undefined => {
-  const previous = payments.find((p) => p.recurring);
+  const previous = payments
+    .filter((p) => p.recurring)
+    .reduce<Payment | undefined>(
+      (latest, p) =>
+        latest === undefined ||
+        p.currentPeriodEnd.getTime() > latest.currentPeriodEnd.getTime()
+          ? p
+          : latest,
+      undefined,
+    );
   return previous !== undefined &&
     (previous.status === PaymentStatus.RenewalFailed ||
       previous.status === PaymentStatus.Cancelled) &&
@@ -664,7 +675,7 @@ export interface AdvancedPeriod extends AdvanceAnchor {
  * a payment records `moneyRef` as its first money.
  */
 export const advanceLocked =
-  (repo: PaymentRepo, moneyRef: string) =>
+  (repo: PaymentRepo, moneyRef: string, keepCancelFrom: Date | null = null) =>
   (
     id: string,
     period: string,
@@ -679,7 +690,7 @@ export const advanceLocked =
         }
         const credited = yield* creditOnto(repo, locked.value, period, at);
         const anchors = credited.anchors;
-        yield* repo.advanceAfterSuccess(id, anchors);
+        yield* repo.advanceAfterSuccess(id, anchors, keepCancelFrom);
         yield* repo.recordExtension(id, {
           orderRef: moneyRef,
           endBefore: credited.endBefore,

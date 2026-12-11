@@ -318,7 +318,9 @@ const recordApproved = (
   deps
     .claimAdvance(orderReference)(
       Effect.gen(function* () {
-        const advanced = yield* advanceLocked(deps.subs, orderReference)(
+        // Our own auto-charge: a cancel stamped since it started stays (the client's
+        // last act was cancelling); the charge only started on a row with none.
+        const advanced = yield* advanceLocked(deps.subs, orderReference, now)(
           sub.id,
           sub.period,
           now,
