@@ -356,6 +356,45 @@ it.effect(
     ),
 );
 
+/** When the provider approved the scheduled charge, as the scheduler recorded it. */
+const APPROVED_AT = new Date('2026-03-01T00:07:00Z');
+
+it.effect(
+  "a settlement reports the scheduler's approval moment, which the success is stamped with whichever copy settles",
+  () =>
+    makeCheckoutApplier(
+      unusedSubs,
+      unusedCheckout,
+      legacyApproval,
+    )(
+      {
+        ...event,
+        settlement: {
+          period: 'P1M',
+          method: 0,
+          periodStart: new Date('2026-02-01T00:00:00Z'),
+          periodEnd: new Date('2026-03-01T00:00:00Z'),
+          nextPaymentDate: new Date('2026-03-01T00:00:00Z'),
+          metadata: null,
+          nextAmount: 30000,
+          approvedAt: APPROVED_AT,
+        },
+      },
+      {
+        matched: true,
+        kind: 'recurring',
+        subscriptionId: 'sub_x',
+        externalUserId: 'sp:1',
+        period: 'P1M',
+        method: 0,
+      },
+    ).pipe(
+      Effect.map((result) => {
+        expect(result).toMatchObject({ approvedAt: APPROVED_AT });
+      }),
+    ),
+);
+
 it.effect(
   'a settlement queued before it carried a next amount reports the amount as unknown',
   () =>
