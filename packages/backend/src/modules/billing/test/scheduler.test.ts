@@ -462,26 +462,58 @@ it.effect(
     }),
 );
 
-/** When the credit got the payer's lock: it waited on a checkout holding it. */
-const LOCKED_LATER = new Date('2026-02-08T00:09:00Z');
+/** When the credit got each of its locks, in order, after the provider approved: each
+ * waited on another writer holding it. */
+const PAYER_LOCKED = new Date('2026-02-08T00:07:00Z');
+const CHARGED_LOCKED = new Date('2026-02-08T00:08:00Z');
+const REPLACEMENT_LOCKED = new Date('2026-02-08T00:09:00Z');
+
+/** The payer's live payment bought after a cancel closed the charged one mid-charge. */
+const replacement: Payment = { ...baseSub, id: 'sub-2' };
 
 it.effect(
-  "an approved charge is stamped when its credit holds the payer's lock, not before",
+  "an approved charge is stamped once its credit holds every lock: the payer's, the charged row's and the replacement's",
   () =>
     Effect.gen(function* () {
-      const { deps, calls } = makeDeps(baseSub);
+      let approved = false;
+      const { deps, calls, rows } = makeDeps(baseSub, {
+        duringCharge: (r) => {
+          approved = true;
+          r.set('sub-1', {
+            ...baseSub,
+            status: PaymentStatus.Cancelled,
+            cancelRequestedAt: NOW,
+          });
+          r.set('sub-2', replacement);
+        },
+      });
+      const lockedAt: Record<string, Date> = {
+        'sub-1': CHARGED_LOCKED,
+        'sub-2': REPLACEMENT_LOCKED,
+      };
       const waiting: SchedulerDeps = {
         ...deps,
         subs: {
           ...deps.subs,
-          lockPayer: () => TestClock.setTime(LOCKED_LATER.getTime()),
+          lockPayer: () =>
+            approved ? TestClock.setTime(PAYER_LOCKED.getTime()) : Effect.void,
+          lockById: (id) =>
+            (approved && lockedAt[id] !== undefined
+              ? TestClock.setTime(lockedAt[id].getTime())
+              : Effect.void
+            ).pipe(Effect.andThen(deps.subs.lockById(id))),
+          findActiveRecurringByExternalUser: () =>
+            Effect.sync(() => Option.fromNullable(rows.get('sub-2'))),
         },
       };
 
       yield* tick(waiting);
 
-      expect(calls.ingested[0]?.occurredAt).toEqual(LOCKED_LATER);
-      expect(calls.ingested[0]?.settlement?.approvedAt).toEqual(LOCKED_LATER);
+      expect(calls.ingested[0]?.settlement?.paymentId).toBe('sub-2');
+      expect(calls.ingested[0]?.occurredAt).toEqual(REPLACEMENT_LOCKED);
+      expect(calls.ingested[0]?.settlement?.approvedAt).toEqual(
+        REPLACEMENT_LOCKED,
+      );
     }),
 );
 

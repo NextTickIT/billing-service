@@ -1404,15 +1404,13 @@ const cancellingBucketIncludesPastDue: EffectScenario = {
 };
 
 /**
- * Kyiv "`n` days from now", mid-morning so the local date is unambiguous. Counted from
- * today's Kyiv date, as the notice query counts from the database's `now()` in Kyiv: from
- * 22:00 UTC the Kyiv date is already the next UTC day. Fake timers cannot help here, the
- * clock that decides is the database's.
+ * Kyiv "`n` days after `kyivToday`", mid-morning so the local date is unambiguous.
+ * `kyivToday` is the database's `now()` in Kyiv, read in the transaction the notice query
+ * runs in (where `now()` stands still), so the fixture and the query count from one day:
+ * from 22:00 UTC the Kyiv date is already the next UTC day, and an app clock read
+ * separately could straddle Kyiv midnight.
  */
-const inDays = (n: number): Date => {
-  const kyivToday = new Date().toLocaleDateString('en-CA', {
-    timeZone: 'Europe/Kyiv',
-  });
+const inDays = (kyivToday: string, n: number): Date => {
   const at = new Date(`${kyivToday}T09:00:00Z`);
   at.setUTCDate(at.getUTCDate() + n);
   return at;
@@ -1424,74 +1422,79 @@ const noticeSweepSelectsUpcoming: EffectScenario = {
     const runtime = makeWorkerRuntime(config);
     try {
       await runtime.runPromise(
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const subs = makePaymentRepo(sql);
-          const base = {
-            amount: 5000,
-            currency: 1 as const,
-            method: 0,
-            period: 'P1M',
-            recurring: true,
-            currentPeriodStart: new Date(),
-            currentPeriodEnd: inDays(3),
-            nextPaymentDate: inDays(3),
-            recurringTokenRef: 'tok',
-            firstFailureAt: null,
-            retryAttempt: 0,
-          };
-          const wanted = yield* subs.insert({
-            ...base,
-            externalUserId: 'sp:notice-due',
-            status: PaymentStatus.Active,
-          });
-          // Token-less crypto: must STILL be notified — it gets a manual-pay prompt.
-          const tokenless = yield* subs.insert({
-            ...base,
-            externalUserId: 'sp:notice-crypto',
-            status: PaymentStatus.Active,
-            recurringTokenRef: null,
-          });
-          // Mid-retry: must NOT be notified.
-          yield* subs.insert({
-            ...base,
-            externalUserId: 'sp:notice-retry',
-            status: PaymentStatus.PastDue,
-            firstFailureAt: new Date(),
-            retryAttempt: 1,
-          });
-          // Wrong day: must NOT be notified.
-          yield* subs.insert({
-            ...base,
-            externalUserId: 'sp:notice-later',
-            status: PaymentStatus.Active,
-            nextPaymentDate: inDays(5),
-          });
-
-          // The query itself is the thing under test: a bound parameter reaches
-          // Postgres untyped, and `date + unknown` is ambiguous — a fake repo cannot
-          // catch that, only a real database can.
-          const found = yield* subs.findUpcomingForNotice(3, 100);
-          const ids = found.map((p) => p.id).sort();
-          assert.deepEqual(
-            ids,
-            [wanted.id, tokenless.id].sort(),
-            'exactly the Active payments due in 3 days, token or not, and nothing mid-retry',
-          );
-
-          const none = yield* subs.findUpcomingForNotice(4, 100);
-          assert.equal(
-            none.length,
-            0,
-            'an offset with nothing due returns nothing',
-          );
-        }),
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          sql.withTransaction(noticeSweepChecks(sql)),
+        ),
       );
     } finally {
       await runtime.dispose();
     }
   },
 };
+
+/** The notice sweep's fixture and checks, in one transaction: one `now()` throughout. */
+const noticeSweepChecks = (sql: SqlClient.SqlClient) =>
+  Effect.gen(function* () {
+    const subs = makePaymentRepo(sql);
+    const today = yield* sql<{ readonly d: string }>`
+            SELECT to_char(now() AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS d
+          `;
+    const kyivToday = today[0]?.d ?? '';
+    const base = {
+      amount: 5000,
+      currency: 1 as const,
+      method: 0,
+      period: 'P1M',
+      recurring: true,
+      currentPeriodStart: new Date(),
+      currentPeriodEnd: inDays(kyivToday, 3),
+      nextPaymentDate: inDays(kyivToday, 3),
+      recurringTokenRef: 'tok',
+      firstFailureAt: null,
+      retryAttempt: 0,
+    };
+    const wanted = yield* subs.insert({
+      ...base,
+      externalUserId: 'sp:notice-due',
+      status: PaymentStatus.Active,
+    });
+    // Token-less crypto: must STILL be notified — it gets a manual-pay prompt.
+    const tokenless = yield* subs.insert({
+      ...base,
+      externalUserId: 'sp:notice-crypto',
+      status: PaymentStatus.Active,
+      recurringTokenRef: null,
+    });
+    // Mid-retry: must NOT be notified.
+    yield* subs.insert({
+      ...base,
+      externalUserId: 'sp:notice-retry',
+      status: PaymentStatus.PastDue,
+      firstFailureAt: new Date(),
+      retryAttempt: 1,
+    });
+    // Wrong day: must NOT be notified.
+    yield* subs.insert({
+      ...base,
+      externalUserId: 'sp:notice-later',
+      status: PaymentStatus.Active,
+      nextPaymentDate: inDays(kyivToday, 5),
+    });
+
+    // The query itself is the thing under test: a bound parameter reaches
+    // Postgres untyped, and `date + unknown` is ambiguous — a fake repo cannot
+    // catch that, only a real database can.
+    const found = yield* subs.findUpcomingForNotice(3, 100);
+    const ids = found.map((p) => p.id).sort();
+    assert.deepEqual(
+      ids,
+      [wanted.id, tokenless.id].sort(),
+      'exactly the Active payments due in 3 days, token or not, and nothing mid-retry',
+    );
+
+    const none = yield* subs.findUpcomingForNotice(4, 100);
+    assert.equal(none.length, 0, 'an offset with nothing due returns nothing');
+  });
 
 export const effectScenarios: readonly EffectScenario[] = [
   quarantineAndDeliver,

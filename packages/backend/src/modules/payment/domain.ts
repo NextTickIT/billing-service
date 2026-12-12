@@ -780,8 +780,8 @@ const closedByCancel = (row: Payment): boolean =>
  * never two active periods. Under the payer's lock (`lockPayer`), before any row lock, so
  * no checkout chooses a payment meanwhile. Runs in the caller's transaction when there is
  * one. `at`, the moment the credit counts from and the success is stamped with, is read
- * once both locks are held: a refund or a checkout that committed while the credit waited
- * comes before it (Track B r2/r3). `credited` is None only when the row is gone or ended
+ * once every lock is held (the payer's, the charged row's, a replacement's): a refund or
+ * a checkout that committed while the credit waited comes before it (Track B r2–r4). `credited` is None only when the row is gone or ended
  * otherwise (a renewal failure).
  */
 export const creditScheduledCharge =
@@ -799,16 +799,18 @@ export const creditScheduledCharge =
       Effect.gen(function* () {
         yield* repo.lockPayer(charged.externalUserId);
         const locked = yield* repo.lockById(charged.id);
-        const at = new Date(yield* Clock.currentTimeMillis);
-        if (
+        const target =
           Option.isNone(locked) ||
           !(isLive(locked.value) || closedByCancel(locked.value))
-        ) {
+            ? null
+            : isLive(locked.value)
+              ? locked.value.id
+              : yield* liveReplacement(repo, locked.value);
+        // Read once every lock is held, the replacement's included.
+        const at = new Date(yield* Clock.currentTimeMillis);
+        if (target === null) {
           return { credited: Option.none(), at };
         }
-        const target = isLive(locked.value)
-          ? locked.value.id
-          : yield* liveReplacement(repo, locked.value);
         const credited = yield* advanceLocked(
           repo,
           moneyRef,
