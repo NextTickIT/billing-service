@@ -12,7 +12,7 @@ import {
   RENEWAL_PAST_DUE_DAYS,
   scalePeriod,
 } from '@billing-service/shared';
-import { Effect, Option } from 'effect';
+import { Clock, Effect, Option } from 'effect';
 
 import type { DeferRefusal } from '@/infra/http/errors.js';
 import type {
@@ -779,33 +779,43 @@ const closedByCancel = (row: Payment): boolean =>
  * (paid for after the close), that one is extended by the period instead, so there are
  * never two active periods. Under the payer's lock (`lockPayer`), before any row lock, so
  * no checkout chooses a payment meanwhile. Runs in the caller's transaction when there is
- * one. None only when the row is gone or ended otherwise (a renewal failure).
+ * one. `at`, the moment the credit counts from and the success is stamped with, is read
+ * once both locks are held: a refund or a checkout that committed while the credit waited
+ * comes before it (Track B r2/r3). `credited` is None only when the row is gone or ended
+ * otherwise (a renewal failure).
  */
 export const creditScheduledCharge =
   (repo: PaymentRepo, moneyRef: string) =>
   (
     charged: Payment,
-    at: Date,
-  ): Effect.Effect<Option.Option<AdvancedPeriod>, SqlError.SqlError> =>
+  ): Effect.Effect<
+    {
+      readonly credited: Option.Option<AdvancedPeriod>;
+      readonly at: Date;
+    },
+    SqlError.SqlError
+  > =>
     repo.transaction(
       Effect.gen(function* () {
         yield* repo.lockPayer(charged.externalUserId);
         const locked = yield* repo.lockById(charged.id);
+        const at = new Date(yield* Clock.currentTimeMillis);
         if (
           Option.isNone(locked) ||
           !(isLive(locked.value) || closedByCancel(locked.value))
         ) {
-          return Option.none();
+          return { credited: Option.none(), at };
         }
         const target = isLive(locked.value)
           ? locked.value.id
           : yield* liveReplacement(repo, locked.value);
-        return yield* advanceLocked(
+        const credited = yield* advanceLocked(
           repo,
           moneyRef,
           true,
           target === charged.id,
         )(target, charged.period, at, () => true);
+        return { credited, at };
       }),
     );
 

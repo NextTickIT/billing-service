@@ -462,6 +462,29 @@ it.effect(
     }),
 );
 
+/** When the credit got the payer's lock: it waited on a checkout holding it. */
+const LOCKED_LATER = new Date('2026-02-08T00:09:00Z');
+
+it.effect(
+  "an approved charge is stamped when its credit holds the payer's lock, not before",
+  () =>
+    Effect.gen(function* () {
+      const { deps, calls } = makeDeps(baseSub);
+      const waiting: SchedulerDeps = {
+        ...deps,
+        subs: {
+          ...deps.subs,
+          lockPayer: () => TestClock.setTime(LOCKED_LATER.getTime()),
+        },
+      };
+
+      yield* tick(waiting);
+
+      expect(calls.ingested[0]?.occurredAt).toEqual(LOCKED_LATER);
+      expect(calls.ingested[0]?.settlement?.approvedAt).toEqual(LOCKED_LATER);
+    }),
+);
+
 it.effect(
   'an approved charge whose row vanished before the advance is ingested with no snapshot',
   () =>

@@ -303,15 +303,18 @@ const promptManual = (deps: SchedulerDeps, sub: Payment, now: Date) =>
   });
 
 /**
- * Record an Approved charge (tx 2), `now` being the moment the provider approved it
- * (`chargeCard`): advance from the locked anchor and feed the success
+ * Record an Approved charge (tx 2), stamped with the moment its credit took the locks,
+ * after the provider answered, not the tick's (`creditScheduledCharge`): a refund or a
+ * checkout that landed while the charge was in flight comes before this success in every
+ * consumer's order (lead decision, Track B r2). Advance from the locked anchor and feed
+ * the success
  * back through the pipeline, committed together under the `scheduler.advance` claim on
  * this `orderReference` — a duplicate Approved for the same attempt replays instead of
  * advancing twice, and a crash can never credit the period without its money event.
  * A prolongation that committed after the charge is stacked on, never overwritten.
  */
 const recordApproved = (
-  { deps, state, now: approvedAt }: TickContext,
+  { deps, state }: TickContext,
   sub: Payment,
   orderReference: string,
   response: W4pChargeResponse,
@@ -323,10 +326,8 @@ const recordApproved = (
         // arrived while it was in flight: it stays (the client's last act was cancelling).
         // A row a refund or cancel closed meanwhile is still credited (never money without
         // a period), or the payer's newer live payment is (`creditScheduledCharge`).
-        const advanced = yield* creditScheduledCharge(
-          deps.subs,
-          orderReference,
-        )(sub, approvedAt);
+        const { credited: advanced, at: approvedAt } =
+          yield* creditScheduledCharge(deps.subs, orderReference)(sub);
         const settlement = settlementOf(advanced, sub, approvedAt);
         yield* deps.ingest(
           withSettlement(
@@ -380,16 +381,7 @@ const chargeCard = (ctx: TickContext, sub: Payment) =>
       productName: productNameFor(sub),
     });
     if (response.transactionStatus === 'Approved') {
-      // The approval moment, read after the provider answered, not the tick's: a refund
-      // or a checkout that landed while the charge was in flight comes before this
-      // success in every consumer's order (lead decision, Track B r2).
-      const approvedAt = new Date(yield* Clock.currentTimeMillis);
-      return yield* recordApproved(
-        { ...ctx, now: approvedAt },
-        sub,
-        orderReference,
-        response,
-      );
+      return yield* recordApproved(ctx, sub, orderReference, response);
     }
     yield* onFailure(deps, sub, response.reason ?? 'charge declined', now);
   });
