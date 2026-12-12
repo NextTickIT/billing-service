@@ -1403,6 +1403,21 @@ const cancellingBucketIncludesPastDue: EffectScenario = {
   },
 };
 
+/**
+ * Kyiv "`n` days from now", mid-morning so the local date is unambiguous. Counted from
+ * today's Kyiv date, as the notice query counts from the database's `now()` in Kyiv: from
+ * 22:00 UTC the Kyiv date is already the next UTC day. Fake timers cannot help here, the
+ * clock that decides is the database's.
+ */
+const inDays = (n: number): Date => {
+  const kyivToday = new Date().toLocaleDateString('en-CA', {
+    timeZone: 'Europe/Kyiv',
+  });
+  const at = new Date(`${kyivToday}T09:00:00Z`);
+  at.setUTCDate(at.getUTCDate() + n);
+  return at;
+};
+
 const noticeSweepSelectsUpcoming: EffectScenario = {
   name: 'notice sweep: the upcoming-charge query runs and picks only the right payments',
   run: async ({ config }) => {
@@ -1412,13 +1427,6 @@ const noticeSweepSelectsUpcoming: EffectScenario = {
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const subs = makePaymentRepo(sql);
-          // Kyiv "3 days from now", mid-morning so the local date is unambiguous.
-          const inDays = (n: number): Date => {
-            const at = new Date();
-            at.setUTCDate(at.getUTCDate() + n);
-            at.setUTCHours(9, 0, 0, 0);
-            return at;
-          };
           const base = {
             amount: 5000,
             currency: 1 as const,
