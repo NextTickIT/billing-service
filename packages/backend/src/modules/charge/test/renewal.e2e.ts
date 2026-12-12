@@ -2466,6 +2466,10 @@ const tickRevivesChargedPaymentWhenNewerClosesMidCredit: EffectScenario = {
     }),
 };
 
+/** The end and next charge of the revived payment once it carries the charge (P4W from
+ * the due date) and the checkout (P4W stacked on it). */
+const BOTH_CREDITED = '2027-02-01T00:00';
+
 /** The payer's new recurring purchase, paid while the credit is parked. */
 const PAYER_CHK = 'chk_payer_race';
 
@@ -2551,9 +2555,14 @@ const creditAndCheckoutOfOnePayerLeaveOnePayment: EffectScenario = {
           'one live payment',
         ],
         [
-          `SELECT count(*) FROM payment_extensions WHERE "paymentId" = '${sub.id}'`,
-          '2',
-          'the revived payment carries the charge and the checkout',
+          `SELECT string_agg(CASE WHEN "orderRef" LIKE 'sub_${sub.id}_%' THEN 'charge' ELSE "orderRef" END, ',' ORDER BY "createdAt", id) FROM payment_extensions WHERE "paymentId" = '${sub.id}'`,
+          `charge,${PAYER_CHK}`,
+          'the revived payment carries the charge, then the checkout',
+        ],
+        [
+          `SELECT to_char("currentPeriodEnd" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI') || ' ' || to_char("nextPaymentDate" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI') FROM payments WHERE id = '${sub.id}'`,
+          `${BOTH_CREDITED} ${BOTH_CREDITED}`,
+          'both periods credited: the charge from its moment, the checkout stacked on it',
         ],
       ]);
     }),
