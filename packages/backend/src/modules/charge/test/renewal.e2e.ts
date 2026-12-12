@@ -2466,6 +2466,99 @@ const tickRevivesChargedPaymentWhenNewerClosesMidCredit: EffectScenario = {
     }),
 };
 
+/** The payer's new recurring purchase, paid while the credit is parked. */
+const PAYER_CHK = 'chk_payer_race';
+
+/** The refund-closed payment of `contact` charged and credited by a tick, parked inside
+ * its credit (payer lock held, payment revived, not committed) until `gate` opens. */
+const parkedCredit = (contact: string) =>
+  Effect.gen(function* () {
+    yield* registerHandlers;
+    const sql = yield* SqlClient.SqlClient;
+    const subs = makePaymentRepo(sql);
+    const sub = yield* seedSub(subs, {
+      externalUserId: contact,
+      end: CANCEL_END,
+    });
+    const gate = yield* makeGate;
+    const parked: PaymentRepo = {
+      ...subs,
+      recordExtension: (id, extension) =>
+        subs
+          .recordExtension(id, extension)
+          .pipe(Effect.tap(() => pauseAt(gate))),
+    };
+    const credit = yield* Effect.fork(
+      tick({ subs: parked, client: refundedMidCharge(sql, sub.id) }).pipe(
+        onDate(CANCEL_END),
+      ),
+    );
+    yield* Deferred.await(gate.reached).pipe(
+      Effect.timeoutFail({
+        duration: '20 seconds',
+        onTimeout: () => 'the credit never parked',
+      }),
+    );
+    return { sub, gate, credit };
+  });
+
+/**
+ * Track B r3 item 2: while the credit is parked holding the payer's lock, a recurring
+ * checkout of the same payer settles. Postgres must show the checkout parked on the
+ * payer's lock; the credit then commits, and the checkout finds the revived payment and
+ * stacks on it.
+ */
+const creditRacingCheckout = (contact: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* makeCheckoutRepo(sql).insert(
+      legacyRow(PAYER_CHK, contact, null, {
+        currency: 0,
+        method: PaymentMethod.Card,
+      }),
+    );
+    const { sub, gate, credit } = yield* parkedCredit(contact);
+    const settle = yield* settlementHandler();
+    const checkout = yield* Effect.fork(
+      settle(
+        asPayload(
+          callback(PAYER_CHK, `w4pcb:${PAYER_CHK}|Approved`, CANCEL_END),
+        ),
+      ),
+    );
+    // The checkout waits on the payer's lock the parked credit holds.
+    yield* awaitLockWait(sql, '%pg_advisory_xact_lock%');
+    yield* openGate(gate);
+    yield* Fiber.join(credit);
+    yield* Fiber.join(checkout);
+    yield* drain;
+    return sub;
+  });
+
+const creditAndCheckoutOfOnePayerLeaveOnePayment: EffectScenario = {
+  // Track B r3 item 2 (both reviewers): the payer lock serialises the credit and a
+  // checkout, so they never both find "no live payment" and leave two.
+  name: "renewal: a scheduler credit reviving a closed payment and the payer's concurrent checkout leave one live payment carrying both",
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const contact = 'sp:payer-race';
+      const sub = await run(creditRacingCheckout(contact));
+
+      await expectRows(query, [
+        [
+          `SELECT count(*) FROM payments WHERE "externalUserId" = '${contact}' AND status IN (0, 1)`,
+          '1',
+          'one live payment',
+        ],
+        [
+          `SELECT count(*) FROM payment_extensions WHERE "paymentId" = '${sub.id}'`,
+          '2',
+          'the revived payment carries the charge and the checkout',
+        ],
+      ]);
+    }),
+};
+
 const clientPaymentWithdrawsCancel: EffectScenario = {
   // OPERATOR 2026-12-11: the client paying before P + 14 d after a cancel counts from P and
   // withdraws the cancel; the next due date is then charged, not lapsed.
@@ -2510,6 +2603,7 @@ export const renewalScenarios: readonly EffectScenario[] = [
   tickCreditsChargeApprovedAfterCancelLapsed,
   tickCreditsCancelledNewerPaymentAfterRefund,
   tickRevivesChargedPaymentWhenNewerClosesMidCredit,
+  creditAndCheckoutOfOnePayerLeaveOnePayment,
   clientPaymentWithdrawsCancel,
   t15FailureInjection,
   t16BarrierSchedulerAdvance,

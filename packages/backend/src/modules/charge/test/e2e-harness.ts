@@ -356,24 +356,27 @@ export const seedSub = (subs: PaymentRepo, s: SubSeed) =>
 /**
  * The scheduler's approval of `orderReference` committed — the credited advance and its
  * ledger record, as `recordApproved` writes them — without its own receipt copy: the copy
- * a scenario ingests (a callback, the poller's) is the one the queue takes.
+ * a scenario ingests (a callback, the poller's) is the one the queue takes. Approved at
+ * the scenario's clock (`onDate` sets it), which both the credit and the stamp use.
  */
 export const recordApproval = (
   sub: Pick<Payment, 'id' | 'period' | 'method'>,
   orderReference: string,
 ) =>
-  Effect.flatMap(SqlClient.SqlClient, (sql) =>
-    ledgerClaimAdvance(sql)(orderReference)(
-      // As the scheduler credits: any cancel present stays.
-      advanceLocked(makePaymentRepo(sql), orderReference, true)(
-        sub.id,
-        sub.period,
-        new Date(),
-        isLive,
-      ).pipe(
-        Effect.map((advanced) => ({
-          settlement: settlementOf(advanced, sub, new Date()),
-        })),
+  Effect.all([SqlClient.SqlClient, Clock.currentTimeMillis]).pipe(
+    Effect.flatMap(([sql, nowMs]) =>
+      ledgerClaimAdvance(sql)(orderReference)(
+        // As the scheduler credits: any cancel present stays.
+        advanceLocked(makePaymentRepo(sql), orderReference, true)(
+          sub.id,
+          sub.period,
+          new Date(nowMs),
+          isLive,
+        ).pipe(
+          Effect.map((advanced) => ({
+            settlement: settlementOf(advanced, sub, new Date(nowMs)),
+          })),
+        ),
       ),
     ),
   );
