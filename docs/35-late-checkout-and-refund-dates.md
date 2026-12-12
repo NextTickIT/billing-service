@@ -78,7 +78,17 @@ cancel stays: the payment is Active again until that end, then lapses. If by the
 payer holds another live recurring payment (paid for after the close), that payment is
 extended by the period instead and the closed one stays closed, so there are never two
 active periods; the success is filed (and its charge fixed) under the payment it
-credited, so a refund of that charge takes back that extension.
+credited, so a refund of that charge takes back that extension. That payment is found
+and then checked again under its row lock: a refund may close it in between, and then
+the search repeats; with none left, the charged payment is revived. The credit and every
+recurring checkout take a per-payer advisory lock first (`lockPayer`), so they cannot
+both find "no live payment" and leave two. The charge is not recorded as the other
+payment's first money (an unpaid card-check payment would otherwise pass as paid).
+
+The success of a scheduled charge is stamped with the moment the provider approved it,
+not the tick's start (both the scheduler's own copy and a receipt that settles first
+carry it, `Settlement.approvedAt`). A refund or a checkout that landed while the charge
+was in flight therefore comes before the success in the CRM's `occurredAt` order.
 
 `payment_succeeded` reports `cancelled: true` (stored success: `cancelled`) when the
 credit kept a pending cancel; the key is absent otherwise. The CRM reads it as "paid
@@ -104,7 +114,7 @@ comparing dates:
 | bought the current end | not after the refund moment (with the deferred days) | the payment is cancelled, ending (and never charged) at the refund moment; `periodRefunded` |
 | bought an earlier end (a newer order stacked on it, or a refund already lapsed the payment) | — | nothing changes: only the extension that bought the current end rolls back |
 | is from before 0031 and bought the current end (its success is the payment's latest with a window), the payment still renews (Active/PastDue) | — | the dates stay (what it bought is unknown); `periodRefunded`, and the payment is cancelled from the refund moment unless already cancelled |
-| same, the payment no longer renews (it expired long ago) | — | `periodRefunded`; nothing is reported, so the CRM changes nothing |
+| bought the current end (any order, before or after 0031), the payment no longer renews (Renewal failed or Cancelled) | — | the dates stay; `periodRefunded`, and `cancelRequestedAt` is set unless already set (harmless on a closed row); nothing is reported, so the CRM changes nothing |
 | is from before 0031 and did not | — | nothing changes |
 
 A refund means a cancel (OPERATOR 2026-12-11). After a restore, access lasts until the
@@ -153,18 +163,16 @@ SELECT count(*) FROM charges
 WHERE status = 'refunded' AND "matchResult" = 'quarantined';
 ```
 
-A refund lapse writes Cancelled directly and publishes no `renewal_failed` (the
-`payment_lapse` job is not involved). Nothing downstream needs one: the CRM takes the
-lapse from `payment_refunded` (`period_end` = the refund moment, `cancelled: true`); the
-renewal-failed email ("не удалось продлить подписку") would be wrong for a refund; and the
-CRM's other use of a lapse's `payment_failed` (retiring a card-check handover) is for a
-payment whose first charge never came, while a refunded payment took money. The CRM
-side confirms the last point in its own round. A restore leaves the payment Active
-with a pending cancel, so the scheduler lapses it at the restored end through
-`payment_lapse` and emits `renewal_failed` (`reason: cancelled`) as for any cancel. A lapse
-also moves the end of a payment that had already ended before the refund up to the
-refund moment (its `currentPeriodEnd` is T); the CRM reads that T, which is not after
-the refund, as "nothing paid remains".
+A refund lapse writes Cancelled directly and publishes no lapse event: no
+`renewal_failed`, no `payment_failed` (the `payment_lapse` job is not involved). The
+CRM profile and analytics read `payment_failed` (stage renewal) as a failed renewal, which
+a refund is not. When the payment was in its retry ladder (Past due), the lapse also
+stops billing's own retries: the closed status takes it off the due list, and its retry
+state (`firstFailureAt`, `retryAttempt`) is cleared. The CRM derives the stopped cycle
+from `payment_refunded` (`period_end` = the refund moment, `cancelled: true`). A restore
+leaves the payment Active with a pending cancel, so the scheduler lapses it at the
+restored end through `payment_lapse` and emits `renewal_failed` (`reason: cancelled`) as
+for any cancel.
 
 A fresh payment that resumed a lapsed one records its period start (that payment's end P,
 or a later `startsAt`) as the end before it, so a refund with P still ahead (a cancel with time left, withdrawn by paying) puts the

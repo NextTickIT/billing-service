@@ -69,6 +69,7 @@ const makeFakeRepo = (existing: Payment | null) => {
         extended = { id, input };
       }),
     transaction: (effect) => effect,
+    lockPayer: () => Effect.void,
     lockById: () =>
       Effect.succeed(existing === null ? Option.none() : Option.some(existing)),
     findById: () => Effect.die('unused'),
@@ -425,6 +426,7 @@ it.effect(
       const fake = makeFakeRepo(paidAhead);
       const repo: PaymentRepo = {
         ...fake.repo,
+        lockPayer: () => Effect.void,
         lockById: () =>
           Effect.succeed(
             Option.some({ ...paidAhead, status: PaymentStatus.RenewalFailed }),

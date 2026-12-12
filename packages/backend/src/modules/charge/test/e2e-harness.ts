@@ -305,9 +305,13 @@ export const onDate =
         Effect.withClock<Clock.Clock>({
           [Clock.ClockTypeId]: Clock.ClockTypeId,
           unsafeCurrentTimeMillis: () => at.getTime(),
-          currentTimeMillis: Effect.succeed(at.getTime()),
+          // Read on each call: a scenario moves the clock mid-tick with `at.setTime`
+          // (the provider answering later than the tick began).
+          currentTimeMillis: Effect.sync(() => at.getTime()),
           unsafeCurrentTimeNanos: () => BigInt(at.getTime()) * 1_000_000n,
-          currentTimeNanos: Effect.succeed(BigInt(at.getTime()) * 1_000_000n),
+          currentTimeNanos: Effect.sync(
+            () => BigInt(at.getTime()) * 1_000_000n,
+          ),
           // Sleeps stay real: only the date the tick reads is fixed.
           sleep: (duration) => real.sleep(duration),
         }),
@@ -367,7 +371,9 @@ export const recordApproval = (
         new Date(),
         isLive,
       ).pipe(
-        Effect.map((advanced) => ({ settlement: settlementOf(advanced, sub) })),
+        Effect.map((advanced) => ({
+          settlement: settlementOf(advanced, sub, new Date()),
+        })),
       ),
     ),
   );

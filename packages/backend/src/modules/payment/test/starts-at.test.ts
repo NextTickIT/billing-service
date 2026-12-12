@@ -113,6 +113,7 @@ const recordingRepo = (existing: Payment | null) => {
     Effect.succeed(existing === null ? Option.none() : Option.some(existing));
   const repo = {
     findActiveRecurringByExternalUser: found,
+    lockPayer: () => Effect.void,
     lockById: found,
     findByExternalUser: () =>
       Effect.succeed(existing === null ? [] : [existing]),

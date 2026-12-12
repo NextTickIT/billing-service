@@ -81,6 +81,7 @@ const repoWith = (
   const repo = {
     transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
     findActiveRecurringByExternalUser: found,
+    lockPayer: () => Effect.void,
     lockById: found,
     findByExternalUser: () => Effect.succeed(history),
     recordExtension: (id: string, ext: ExtensionInput) =>

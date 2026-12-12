@@ -59,6 +59,7 @@ export const chargeIncomingEvent = (
 export const settlementOf = (
   advanced: Option.Option<AdvancedPeriod>,
   charged: Pick<Payment, 'period' | 'method'>,
+  approvedAt: Date,
 ): Settlement | null =>
   Option.match(advanced, {
     onNone: () => null,
@@ -72,6 +73,7 @@ export const settlementOf = (
       nextAmount: period.nextAmount,
       paymentId: period.paymentId,
       ...(period.cancelled ? { cancelled: true } : {}),
+      approvedAt,
     }),
   });
 
@@ -79,8 +81,9 @@ export const withSettlement = (
   charge: Charge,
   advanced: Option.Option<AdvancedPeriod>,
   charged: Pick<Payment, 'period' | 'method'>,
+  approvedAt: Date,
 ): Charge => {
-  const settlement = settlementOf(advanced, charged);
+  const settlement = settlementOf(advanced, charged, approvedAt);
   return settlement === null ? charge : { ...charge, settlement };
 };
 

@@ -135,6 +135,16 @@ export interface PaymentRepo {
   readonly lockById: (
     id: string,
   ) => Effect.Effect<Option.Option<Payment>, SqlError.SqlError>;
+  /**
+   * Serialise the writers that choose a payer's recurring payment (a recurring checkout,
+   * the credit of an approved scheduled charge) on a transaction-scoped advisory lock,
+   * taken before any payment row lock. Two of them can then never both find "no live
+   * payment" and leave two Active rows. Keyed apart from the checkout-session lock on the
+   * same id, which a settlement may already hold. Meaningless outside a transaction.
+   */
+  readonly lockPayer: (
+    externalUserId: string,
+  ) => Effect.Effect<void, SqlError.SqlError>;
   /** Payments due to be charged now (active or in the retry window). */
   readonly findDue: (
     now: Date,
@@ -353,6 +363,11 @@ const lockById = (sql: SqlClient.SqlClient) => (id: string) =>
   sql<Payment>`
     SELECT ${sql.unsafe(COLUMNS)} FROM payments WHERE id = ${id} FOR UPDATE
   `.pipe(Effect.map((rows) => Option.fromNullable(rows[0])));
+
+const lockPayer = (sql: SqlClient.SqlClient) => (externalUserId: string) =>
+  sql`SELECT pg_advisory_xact_lock(hashtext(${`payer:${externalUserId}`}))`.pipe(
+    Effect.asVoid,
+  );
 
 const findDue = (sql: SqlClient.SqlClient) => (now: Date, limit: number) =>
   sql<Payment>`
@@ -842,6 +857,7 @@ export const makePaymentRepo = (sql: SqlClient.SqlClient): PaymentRepo => ({
   resumeFacts: resumeFacts(sql),
   recordExtension: recordExtension(sql),
   lockById: lockById(sql),
+  lockPayer: lockPayer(sql),
   findDue: findDue(sql),
   insert: insert(sql),
   extend: extend(sql),

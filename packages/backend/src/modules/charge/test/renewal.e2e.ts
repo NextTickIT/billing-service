@@ -11,7 +11,7 @@ import {
   PaymentMethod,
   PaymentStatus,
 } from '@billing-service/shared';
-import { Effect, Either, Exit, Fiber, Option } from 'effect';
+import { Deferred, Effect, Either, Exit, Fiber, Option } from 'effect';
 
 import { claimBatch, reapStale } from '@/infra/queue/store.js';
 import { TaskRegistry } from '@/infra/task-registry.js';
@@ -169,7 +169,9 @@ const schedulerAdvance = (
       sub.nextPaymentDate,
       isLive,
     ).pipe(
-      Effect.map((advanced) => ({ settlement: settlementOf(advanced, sub) })),
+      Effect.map((advanced) => ({
+        settlement: settlementOf(advanced, sub, sub.nextPaymentDate),
+      })),
     ),
   );
 
@@ -2274,6 +2276,192 @@ const tickCreditsNewerPaymentAfterRefund: EffectScenario = {
           't',
           "the charge's order bought the newer payment's end",
         ],
+        [
+          `SELECT "firstMoneyRef" IS NULL FROM payments WHERE id = '${newer}'`,
+          't',
+          "money charged on the refunded payment is not the newer one's first",
+        ],
+      ]);
+    }),
+};
+
+/** A WFP client whose charge sees the client's cancel lapse the payment (the lapse job's
+ * own write, on its due date), then approves. */
+const lapsedMidCharge = (
+  sql: SqlClient.SqlClient,
+  subId: string,
+): SchedulerDeps['client'] => ({
+  charge: (input) =>
+    sql`UPDATE payments SET "cancelRequestedAt" = ${new Date(MID_CHARGE_CANCEL)} WHERE id = ${subId}`.pipe(
+      Effect.andThen(
+        makePaymentRepo(sql).markCancelledLapsed(subId, CANCEL_END.getTime()),
+      ),
+      Effect.orDie,
+      Effect.andThen(approving.charge(input)),
+    ),
+});
+
+/** The cancel the payer's newer payment carries before the charge on the old one
+ * approves. */
+const NEWER_CANCEL = '2026-12-06T12:00:00.000Z';
+
+/** As `refundedAndRepaidMidCharge`, and the newer payment is cancelled too. */
+const refundedAndRepaidCancelledMidCharge =
+  (externalUserId: string) =>
+  (sql: SqlClient.SqlClient, subId: string): SchedulerDeps['client'] => ({
+    charge: (input) =>
+      makeChargeRepo(sql)
+        .applyRefundRevert(subId, {
+          kind: 'lapse',
+          at: new Date(MID_CHARGE_CANCEL),
+        })
+        .pipe(
+          Effect.andThen(
+            seedSub(makePaymentRepo(sql), { externalUserId, end: NEWER_END }),
+          ),
+          Effect.tap(
+            (newer) =>
+              sql`UPDATE payments SET "cancelRequestedAt" = ${new Date(NEWER_CANCEL)} WHERE id = ${newer.id}`,
+          ),
+          Effect.orDie,
+          Effect.andThen(approving.charge(input)),
+        ),
+  });
+
+const tickCreditsCancelledNewerPaymentAfterRefund: EffectScenario = {
+  // Fable r2 M5 case 2: the newer payment that takes the credit carries its own pending
+  // cancel. It is extended, the cancel stays, and the success under its id says so.
+  name: "renewal: a scheduler charge approved after a refund extends the payer's newer payment and keeps that payment's own cancel",
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const contact = 'sp:refund-repaid-cancelled';
+      const refunded = await run(
+        tickedWith(contact, refundedAndRepaidCancelledMidCharge(contact)),
+      );
+      const newer = await trimmed(
+        query,
+        `SELECT id FROM payments WHERE "externalUserId" = '${contact}' AND id <> '${refunded.id}'`,
+      );
+
+      await expectRows(query, [
+        [
+          `SELECT status || ' ' || to_char("currentPeriodEnd" AT TIME ZONE 'UTC', 'YYYY-MM-DD') || ' ' || to_char("cancelRequestedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI') FROM payments WHERE id = '${newer}'`,
+          `${String(PaymentStatus.Active)} ${NEWER_EXTENDED} 2026-12-06T12:00`,
+          'the newer payment is extended and keeps its own cancel',
+        ],
+        [
+          successOf(contact),
+          `${newer} true`,
+          'the success under the newer payment reports the kept cancel',
+        ],
+      ]);
+    }),
+};
+
+const tickCreditsChargeApprovedAfterCancelLapsed: EffectScenario = {
+  // Fable r2 item 10: a cancel that lapses the payment while the charge is in flight. The
+  // money was taken, so the period is credited and the cancel kept, reported cancelled.
+  name: 'renewal: a scheduler charge approved after the client cancel lapsed the payment credits the period and keeps the cancel',
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const settled = await run(
+        tickedWith('sp:lapse-midcharge', lapsedMidCharge),
+      );
+
+      assert.equal(
+        settled.status,
+        PaymentStatus.Active,
+        'credited, not lapsed',
+      );
+      assert.equal(
+        settled.currentPeriodEnd.toISOString(),
+        RESUMED_END,
+        'the charged period is credited',
+      );
+      assert.equal(
+        settled.cancelRequestedAt?.toISOString(),
+        MID_CHARGE_CANCEL,
+        'the cancel stays',
+      );
+      assert.equal(
+        await trimmed(query, successOf('sp:lapse-midcharge')),
+        `${settled.id} true`,
+        'the success reports the kept cancel',
+      );
+    }),
+};
+
+/** As `refundedAndRepaidMidCharge`, and a refund of the newer payment, holding its row
+ * lock at `gate`, closes it while the credit waits for that lock: the gate opens once
+ * Postgres shows the credit parked on it. */
+const newerClosedWhileCrediting =
+  (externalUserId: string) =>
+  (sql: SqlClient.SqlClient, subId: string): SchedulerDeps['client'] => ({
+    charge: (input) =>
+      Effect.gen(function* () {
+        const subs = makePaymentRepo(sql);
+        yield* makeChargeRepo(sql).applyRefundRevert(subId, {
+          kind: 'lapse',
+          at: new Date(MID_CHARGE_CANCEL),
+        });
+        const newer = yield* seedSub(subs, { externalUserId, end: NEWER_END });
+        const gate = yield* makeGate;
+        yield* Effect.forkDaemon(
+          sql.withTransaction(
+            subs.lockById(newer.id).pipe(
+              Effect.andThen(pauseAt(gate)),
+              Effect.andThen(
+                makeChargeRepo(sql).applyRefundRevert(newer.id, {
+                  kind: 'lapse',
+                  at: new Date(MID_CHARGE_CANCEL),
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* Deferred.await(gate.reached);
+        yield* Effect.forkDaemon(
+          awaitLockWait(sql, '%FROM payments WHERE id = %FOR UPDATE%').pipe(
+            Effect.andThen(openGate(gate)),
+          ),
+        );
+        return yield* approving.charge(input);
+      }).pipe(Effect.orDie),
+  });
+
+const tickRevivesChargedPaymentWhenNewerClosesMidCredit: EffectScenario = {
+  // Track B r2 B1 (lead): the newer live payment found for the credit closes before its
+  // row lock is taken. It is checked again under that lock; with no live payment left,
+  // the charged payment is revived for the period. Never money taken without a credit.
+  name: 'renewal: a scheduler charge whose replacement payment closes before its lock revives and credits the charged payment',
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const contact = 'sp:refund-barrier';
+      const settled = await run(
+        tickedWith(contact, newerClosedWhileCrediting(contact)),
+      );
+
+      assert.equal(
+        settled.status,
+        PaymentStatus.Active,
+        'the charged payment is revived',
+      );
+      assert.equal(
+        settled.currentPeriodEnd.toISOString(),
+        RESUMED_END,
+        'the charged period runs from the charge',
+      );
+      await expectRows(query, [
+        [
+          `SELECT count(*) FROM payments WHERE "externalUserId" = '${contact}' AND status IN (0, 1)`,
+          '1',
+          'one active period',
+        ],
+        [
+          successOf(contact),
+          `${settled.id} true`,
+          'the success is filed under the charged payment, its cancel kept',
+        ],
       ]);
     }),
 };
@@ -2319,6 +2507,9 @@ export const renewalScenarios: readonly EffectScenario[] = [
   tickKeepsCancelStampedMidCharge,
   tickCreditsChargeApprovedAfterRefund,
   tickCreditsNewerPaymentAfterRefund,
+  tickCreditsChargeApprovedAfterCancelLapsed,
+  tickCreditsCancelledNewerPaymentAfterRefund,
+  tickRevivesChargedPaymentWhenNewerClosesMidCredit,
   clientPaymentWithdrawsCancel,
   t15FailureInjection,
   t16BarrierSchedulerAdvance,

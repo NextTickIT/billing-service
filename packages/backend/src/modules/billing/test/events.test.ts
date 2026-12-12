@@ -17,6 +17,9 @@ const charge: Charge = {
   payload: {},
 };
 
+/** When the provider approved the charge: after the tick that started it. */
+const APPROVED_AT = new Date('2026-03-01T00:05:00Z');
+
 describe('withSettlement', () => {
   // Every field distinct, the next charge date included, so reporting one field as
   // another (e.g. the window's end as the next charge) cannot pass. The charged terms are
@@ -34,6 +37,7 @@ describe('withSettlement', () => {
         cancelled: false,
       }),
       { period: 'P4W', method: 1 },
+      APPROVED_AT,
     );
 
     expect(settled.settlement).toEqual({
@@ -45,6 +49,7 @@ describe('withSettlement', () => {
       metadata: { planCode: 'half_year' },
       nextAmount: 45000,
       paymentId: 'pay_2',
+      approvedAt: APPROVED_AT,
     });
   });
 
@@ -61,16 +66,19 @@ describe('withSettlement', () => {
         cancelled: true,
       }),
       { period: 'P4W', method: 1 },
+      APPROVED_AT,
     );
 
     expect(settled.settlement).toMatchObject({ cancelled: true });
   });
 
   it('leaves the charge without a snapshot when the advance credited nothing', () => {
-    const settled = withSettlement(charge, Option.none(), {
-      period: 'P4W',
-      method: 1,
-    });
+    const settled = withSettlement(
+      charge,
+      Option.none(),
+      { period: 'P4W', method: 1 },
+      APPROVED_AT,
+    );
 
     expect(settled).toEqual(charge);
   });

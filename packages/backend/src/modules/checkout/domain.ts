@@ -932,6 +932,9 @@ const settledReport = (
   charged: { period: settled.period, method: settled.method },
   creditsPeriod: true,
   ...(settled.cancelled === true ? { cancelled: true } : {}),
+  ...(settled.approvedAt === undefined
+    ? {}
+    : { approvedAt: settled.approvedAt }),
 });
 
 /** The row as it stands: the report of a scheduled charge whose approval recorded no

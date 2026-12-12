@@ -370,6 +370,7 @@ const recordingRepo = () => {
   const repo: PaymentRepo = {
     findActiveRecurringByExternalUser: die,
     transaction: (effect) => effect,
+    lockPayer: () => Effect.void,
     lockById: () =>
       Effect.succeed(Option.some(paymentWith(PaymentStatus.PastDue))),
     findById: () =>

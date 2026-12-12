@@ -36,6 +36,7 @@ const event: Charge = {
 const unusedSubs: PaymentRepo = {
   findActiveRecurringByExternalUser: () => Effect.die('unused'),
   transaction: (effect) => effect,
+  lockPayer: () => Effect.void,
   lockById: () => Effect.die('unused'),
   findById: () => Effect.die('unused'),
   findDue: () => Effect.die('unused'),
@@ -449,6 +450,7 @@ it.effect(
           }),
         // A card change now also records the destination method (Card); a no-op here.
         setMethod: () => Effect.void,
+        lockPayer: () => Effect.void,
         lockById: () => Effect.succeed(Option.some(owingPayment)),
         advanceAfterSuccess: () =>
           Effect.sync(() => {
@@ -596,6 +598,7 @@ it.effect.each([
         // race, so both paths are covered by returning the dead row from the lock.
         findActiveRecurringByExternalUser: () =>
           Effect.succeed(Option.some(dead)),
+        lockPayer: () => Effect.void,
         lockById: () => Effect.succeed(Option.some(dead)),
         findByExternalUser: () => Effect.succeed([dead]),
         insert: (input) =>
@@ -644,6 +647,7 @@ const cardChangeRepo = (status: PaymentStatus) => {
     updateToken: () => Effect.void,
     setMethod: () => Effect.void,
     clearToken: () => Effect.void,
+    lockPayer: () => Effect.void,
     lockById: () => Effect.succeed(Option.some({ ...owingPayment, status })),
     findById: () => Effect.succeed(Option.some({ ...owingPayment, status })),
     advanceAfterSuccess: (_id, anchor) =>
@@ -764,6 +768,7 @@ it.effect(
         transaction: savepoint.transaction,
         findActiveRecurringByExternalUser: () =>
           Effect.succeed(Option.some(live)),
+        lockPayer: () => Effect.void,
         lockById: () => Effect.succeed(Option.some(live)),
       };
       let claimed = 0;

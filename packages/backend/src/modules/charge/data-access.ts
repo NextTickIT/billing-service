@@ -429,9 +429,13 @@ const revertWrite = (
         RETURNING ${sql.unsafe(REVERTED)}
       `;
     case 'lapse':
+      // A row mid retry ladder (PastDue) closes too: the refund ends the payment, so its
+      // retries stop (the closed status takes it off `findDue`) and their state is
+      // dropped. No failure is reported for it (docs/35).
       return sql<RevertedPeriod>`
         UPDATE payments
         SET status = ${PaymentStatus.Cancelled},
+            "firstFailureAt" = NULL, "retryAttempt" = 0,
             "cancelRequestedAt" = COALESCE("cancelRequestedAt", ${revert.at}),
             "currentPeriodEnd" = ${revert.at}, "nextPaymentDate" = ${revert.at},
             "currentPeriodStart" = LEAST("currentPeriodStart", ${revert.at}),

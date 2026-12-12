@@ -10,6 +10,7 @@ import { enqueue } from '@/infra/queue/store.js';
 import {
   ledgerClaimAdvance,
   scheduleTick,
+  type SchedulerDeps,
 } from '@/modules/billing/scheduler.js';
 import { PAYMENT_REBIND } from '@/modules/charge/contracts.js';
 import { makeChargeRepo } from '@/modules/charge/data-access.js';
@@ -24,6 +25,7 @@ import {
   registerHandlers,
   settlementHandler,
   withWorker,
+  type WorkerContext,
 } from '@/modules/charge/test/e2e-harness.js';
 import { makeCheckoutRepo } from '@/modules/checkout/data-access.js';
 import { Outbox } from '@/modules/outbox/domain.js';
@@ -321,16 +323,25 @@ const SET_STATUS = (status: number) =>
 /** The buyer's payments, oldest first: whether a cancel is pending and since when. */
 const BUYER_CANCELS = `SELECT string_agg(coalesce(to_char("cancelRequestedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD'), 'none'), ' | ' ORDER BY "createdAt", id) FROM payments WHERE "externalUserId" = '${BUYER}'`;
 
-/** A scheduler tick on `isoDay` that must not charge anyone, then the worker's pass. */
+/** The refund callback's time: after the tick started the charge, before its approval. */
+const MID_CHARGE_REFUND = '2026-12-07T00:05:00Z';
+/** When the provider approved the charge. */
+const APPROVAL = '2026-12-07T00:10:00Z';
+
+/** A scheduler tick that must not charge anyone on `isoDay`, then the worker's pass. */
 const tickWithoutCharging = (isoDay: string) =>
+  tickCharging(new Date(`${isoDay}T00:00:00Z`), {
+    charge: () => Effect.die('a refund-cancelled row was charged'),
+  });
+
+/** A scheduler tick at `clock` charging with `client`, then the worker's pass. */
+const tickCharging = (clock: Date, client: SchedulerDeps['client']) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* scheduleTick(
       {
         subs: makePaymentRepo(sql),
-        client: {
-          charge: () => Effect.die('a refund-cancelled row was charged'),
-        },
+        client,
         ingest: (yield* ChargePipeline).ingest,
         publish: (yield* Outbox).publish,
         lapse: lapseEnqueuer(sql),
@@ -347,7 +358,7 @@ const tickWithoutCharging = (isoDay: string) =>
         upcomingChargeNoticeDays: [],
         payNowClaimGraceSeconds: 3600,
       },
-    ).pipe(onDate(new Date(`${isoDay}T00:00:00Z`)));
+    ).pipe(onDate(clock));
     yield* drain;
   });
 
@@ -729,6 +740,132 @@ const refundDateScenarios: readonly EffectScenario[] = [
             REFUND_REPORTED('chk_a'),
             'none none',
             'no end and no cancel reported',
+          ],
+        ]);
+      }),
+  },
+  {
+    // Track B r2 B2 (lead): the scheduler charges the payment `chk_a` bought; while the
+    // provider answers, the client is refunded (a real refund callback) and buys again
+    // (`chk_b`, its own checkout). The approval comes after both, so the success is
+    // stamped with it and lands after the refund in every consumer's order; it extends
+    // the new payment.
+    name: 'refund dates: a scheduled charge approved after a refund and a new purchase is stamped at its approval and extends the new payment',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-07'));
+        const clock = new Date('2026-12-07T00:00:00Z');
+
+        // The client's charge runs inside the tick: it borrows the worker's services.
+        await run(
+          Effect.flatMap(Effect.context<WorkerContext>(), (services) =>
+            tickCharging(clock, {
+              charge: () =>
+                ingestAll([
+                  normalizeCallback({
+                    orderReference: 'chk_a',
+                    amount: '300',
+                    currency: 'UAH',
+                    transactionStatus: 'Refunded',
+                    reason: 'Refunded by merchant',
+                    createdDate: String(Date.parse(MID_CHARGE_REFUND) / 1000),
+                  }),
+                ]).pipe(
+                  Effect.andThen(paidOn('chk_b', '2026-12-07')),
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      clock.setTime(Date.parse(APPROVAL));
+                    }),
+                  ),
+                  Effect.as({
+                    transactionStatus: 'Approved' as const,
+                    createdDate: '1700000000',
+                  }),
+                  Effect.provide(services),
+                  Effect.orDie,
+                ),
+            }),
+          ),
+        );
+
+        await expectRows(query, [
+          [
+            `SELECT to_char("occurredAt" AT TIME ZONE 'UTC', 'HH24:MI') FROM domain_events WHERE name = 'recurring_payment_succeeded' AND "externalUserId" = '${BUYER}'`,
+            '00:10',
+            'the success is stamped at the approval',
+          ],
+          [
+            `SELECT (SELECT "occurredAt" FROM domain_events WHERE id = 'evt_refund:chk_a') < (SELECT "occurredAt" FROM domain_events WHERE name = 'recurring_payment_succeeded' AND "externalUserId" = '${BUYER}')`,
+            't',
+            'the refund comes before the success',
+          ],
+          [
+            BUYER_ROWS,
+            `${CANCELLED} 2026-11-07..2026-12-07 next 2026-12-07 refunded | ${ACTIVE} 2026-12-07..2027-02-07 next 2027-02-07`,
+            'the refunded payment stays closed; the new one is extended by the charge',
+          ],
+          [
+            `SELECT "aggregateId" = (SELECT id::text FROM payments WHERE "externalUserId" = '${BUYER}' AND status = 0) FROM domain_events WHERE name = 'recurring_payment_succeeded' AND "externalUserId" = '${BUYER}'`,
+            't',
+            'the success is filed under the new payment',
+          ],
+        ]);
+      }),
+  },
+  {
+    // Lead decision 4 (Track B r2, every refund kind): the refund of the order that bought
+    // the end of a payment that long expired keeps its dates and reports nothing, so the
+    // CRM changes nothing. The period is still marked refunded.
+    name: 'refund dates: a refund of the current extension of an expired payment keeps its dates and reports nothing',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-09-20'));
+        await query(SET_STATUS(RENEWAL_FAILED));
+
+        await run(refundedOn('chk_a', '2026-11-25'));
+
+        await expectRows(query, [
+          [
+            BUYER_ROWS,
+            `${String(RENEWAL_FAILED)} 2026-09-20..2026-10-20 next 2026-10-20 refunded`,
+            'the dates stay; the period is marked refunded',
+          ],
+          [
+            REFUND_REPORTED('chk_a'),
+            'none none',
+            'no end and no cancel reported',
+          ],
+        ]);
+      }),
+  },
+  {
+    // Track B r2 (lead): a refund that lapses a payment mid retry ladder stops billing's
+    // own retries; it reports no failure (the CRM reads the stopped cycle from the
+    // refund's cancel).
+    name: 'refund dates: a refund that lapses a payment in its retry ladder stops the retries and reports no failure',
+    run: ({ config, query }) =>
+      withWorker(config, async (run) => {
+        await run(registerHandlers);
+        await run(paidOn('chk_a', '2026-11-07'));
+        await query(
+          `UPDATE payments SET status = ${String(PAST_DUE)}, "firstFailureAt" = '2026-12-07', "retryAttempt" = 1, "nextPaymentDate" = '2026-12-09' WHERE "externalUserId" = '${BUYER}'`,
+        );
+
+        await run(refundedOn('chk_a', '2026-12-08'));
+        await run(tickWithoutCharging('2026-12-09'));
+
+        await expectRows(query, [
+          [
+            `SELECT status || ' ' || ("firstFailureAt" IS NULL) || ' ' || "retryAttempt" FROM payments WHERE "externalUserId" = '${BUYER}'`,
+            `${CANCELLED} true 0`,
+            'closed, with no retry left',
+          ],
+          [
+            `SELECT count(*) FROM domain_events WHERE "externalUserId" = '${BUYER}' AND name IN ('renewal_failed', 'payment_failed', 'payment_manual_required')`,
+            '0',
+            'no failure reported',
           ],
         ]);
       }),

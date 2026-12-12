@@ -120,6 +120,7 @@ const makeSubsMock = (
 ): PaymentRepo => ({
   findDue: () => Effect.succeed(due),
   findUpcomingForNotice: () => Effect.succeed([]),
+  lockPayer: () => Effect.void,
   lockById: (id) => Effect.sync(() => Option.fromNullable(rows.get(id))),
   advanceAfterSuccess: (id, anchor) =>
     Effect.sync(() => {
@@ -430,7 +431,34 @@ it.effect(
         nextAmount: 30000,
         // Credited to the payment it charged.
         paymentId: 'sub-1',
+        // Approved when the tick charged (the provider answered at once).
+        approvedAt: NOW,
       });
+    }),
+);
+
+/** When the provider approved a charge it took a while to answer: after the tick began. */
+const APPROVED_LATER = new Date('2026-02-08T00:07:00Z');
+
+it.effect(
+  "an approved charge is stamped with the provider's approval, not the tick's start",
+  () =>
+    Effect.gen(function* () {
+      const { deps, calls } = makeDeps(baseSub);
+      const slow: SchedulerDeps = {
+        ...deps,
+        client: {
+          charge: (request) =>
+            TestClock.setTime(APPROVED_LATER.getTime()).pipe(
+              Effect.andThen(deps.client.charge(request)),
+            ),
+        },
+      };
+
+      yield* tick(slow);
+
+      expect(calls.ingested[0]?.occurredAt).toEqual(APPROVED_LATER);
+      expect(calls.ingested[0]?.settlement?.approvedAt).toEqual(APPROVED_LATER);
     }),
 );
 
@@ -1207,6 +1235,7 @@ const settlingAtLock = (
     ...made.deps,
     subs: {
       ...made.deps.subs,
+      lockPayer: () => Effect.void,
       lockById: (id) =>
         Effect.suspend(() => {
           locks += 1;

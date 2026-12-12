@@ -81,6 +81,7 @@ const sessionWith = (promo: CheckoutPromo | null): CheckoutSession => ({
 const deadPayments: PaymentRepo = {
   findActiveRecurringByExternalUser: () => Effect.die('unused'),
   transaction: (effect) => effect,
+  lockPayer: () => Effect.void,
   lockById: () => Effect.die('unused'),
   findById: () => Effect.die('unused'),
   findDue: () => Effect.die('unused'),

@@ -1395,6 +1395,7 @@ const recordingRepos = () => {
   const payments = {
     transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
     findActiveRecurringByExternalUser: record('findActiveRecurring'),
+    lockPayer: () => Effect.void,
     lockById: record('lockById'),
     extend: record('extend'),
     insert: record('insert'),
@@ -2642,6 +2643,7 @@ const owingRow: Payment = {
 const settlingRepos = (row: Payment) => {
   const payments = {
     transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+    lockPayer: () => Effect.void,
     lockById: () => Effect.succeed(Option.some(row)),
     findById: () => Effect.succeed(Option.some(row)),
     findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
@@ -2817,6 +2819,36 @@ it.effect('a scheduled renewal credited with no cancel reports no cancel', () =>
 
     expect(successPayload(h.events)).not.toHaveProperty('cancelled');
   }),
+);
+
+/** When the provider approved a scheduled charge: later than its receipt's own time. */
+const APPROVED_AT = '2026-09-07T00:07:00.000Z';
+
+it.effect.each([
+  [
+    "with the provider's approval when the copy carries it",
+    { approvedAt: APPROVED_AT },
+    APPROVED_AT,
+  ],
+  [
+    "with the receipt's own time when the copy predates the approval stamp",
+    {},
+    encodedPayload('x').occurredAt,
+  ],
+] as const)(
+  'a scheduled renewal success is stamped %s',
+  ([, over, expectedAt]) =>
+    Effect.gen(function* () {
+      const h = harness(scheduledRenewal, settlingRepos(owingRow));
+
+      yield* h.run(scheduledCopy('cstamp', over));
+
+      expect(
+        h.events
+          .find((e) => e.name === 'recurring_payment_succeeded')
+          ?.occurredAt.toISOString(),
+      ).toBe(expectedAt);
+    }),
 );
 
 it.effect(

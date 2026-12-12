@@ -598,10 +598,18 @@ const recordMatchedSuccess = (
       );
     }
     yield* deps.publish(
-      paymentSucceeded(event, match, {
-        ...applied,
-        ...(first ? { cardCheckFirstCharge: true } : {}),
-      }),
+      paymentSucceeded(
+        // A scheduled charge's success happened when the provider approved it, which
+        // its receipt's own time (the charge's start) does not say.
+        applied.approvedAt === undefined
+          ? event
+          : { ...event, occurredAt: applied.approvedAt },
+        match,
+        {
+          ...applied,
+          ...(first ? { cardCheckFirstCharge: true } : {}),
+        },
+      ),
     );
     const migrated = subscriptionMigrated(event, match, applied);
     if (migrated !== null) {

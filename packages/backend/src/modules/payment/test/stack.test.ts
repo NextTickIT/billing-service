@@ -127,6 +127,7 @@ const recordingRepo = (existing: Payment | null) => {
   const repo = {
     transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
     findActiveRecurringByExternalUser: found,
+    lockPayer: () => Effect.void,
     lockById: found,
     findByExternalUser: () =>
       Effect.succeed(existing === null ? [] : [existing]),

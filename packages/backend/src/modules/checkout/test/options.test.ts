@@ -313,6 +313,7 @@ const settlementRepos = (row: Payment | null, writes: Writes) => {
   const payments: PaymentRepo = {
     findActiveRecurringByExternalUser: () =>
       Effect.succeed(Option.fromNullable(row)),
+    lockPayer: () => Effect.void,
     lockById: () => Effect.succeed(Option.fromNullable(row)),
     transaction: (effect) => effect,
     extend: (_id, input) =>

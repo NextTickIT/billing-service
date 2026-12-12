@@ -389,6 +389,11 @@ export const refundRevert = (
   if (target.extensionId !== target.currentExtensionId) {
     return { kind: 'none' };
   }
+  // A payment that no longer renews keeps its dates and is only marked refunded, as a
+  // legacy refund of one is: nothing is reported (lead decision 4, Track B r2).
+  if (!target.live) {
+    return { kind: 'legacy', at: refundAt, live: false };
+  }
   const end = restoredEnd(target, refundAt);
   return end !== null && end.getTime() > refundAt.getTime()
     ? {
@@ -571,7 +576,10 @@ export const createOrExtend =
   (
     params: ApplyPaymentParams,
   ): Effect.Effect<ApplyPaymentResult, SqlError.SqlError> =>
-    applyOnce(repo, params).pipe(
+    // One writer per payer chooses its recurring payment (`lockPayer`): an approved
+    // scheduled charge reviving a closed row cannot race this into two Active rows.
+    repo.lockPayer(params.externalUserId).pipe(
+      Effect.andThen(applyOnce(repo, params)),
       Effect.tap((result) => recordFirstMoney(repo, params, result)),
     );
 
@@ -718,10 +726,12 @@ export interface AdvancedPeriod extends AdvanceAnchor {
  * refunded), which also resets dunning and sets Active. Runs in the caller's
  * transaction when there is one (as a savepoint), else in its own. Returns what it
  * credited, or None when the row is gone or the guard refused. The first such credit of
- * a payment records `moneyRef` as its first money.
+ * a payment records `moneyRef` as its first money, unless `ownMoney` is false: money
+ * charged on another payment is never this one's first (an unpaid card-check payment would
+ * then pass as paid, and its first charge would never be reported).
  */
 export const advanceLocked =
-  (repo: PaymentRepo, moneyRef: string, keepCancel = false) =>
+  (repo: PaymentRepo, moneyRef: string, keepCancel = false, ownMoney = true) =>
   (
     id: string,
     period: string,
@@ -743,7 +753,9 @@ export const advanceLocked =
           endAfter: anchors.currentPeriodEnd,
         });
         // Every advance credits a period for money taken under `moneyRef`.
-        yield* repo.markFirstMoney(id, moneyRef);
+        if (ownMoney) {
+          yield* repo.markFirstMoney(id, moneyRef);
+        }
         return Option.some({
           ...anchors,
           metadata: locked.value.metadata,
@@ -759,14 +771,15 @@ const closedByCancel = (row: Payment): boolean =>
   row.status === PaymentStatus.Cancelled && row.cancelRequestedAt !== null;
 
 /**
- * Credit our approved scheduled charge of `charged` (lead decision, Track B r1). The money
- * was taken, so its period is always credited, and any cancel there is kept (the
+ * Credit our approved scheduled charge of `charged` (lead decisions, Track B r1/r2). The
+ * money was taken, so its period is always credited, and any cancel there is kept (the
  * scheduler only charges a row with no cancel, so a cancel now came while the charge was
  * at the provider). A row a cancel or a refund closed meanwhile is revived for the paid
- * period and lapses at its end; but when the payer already holds another live recurring
- * payment (paid for after the close), that one is extended by the period instead, so
- * there are never two active periods. Runs in the caller's transaction when there is one.
- * None when the row is gone, or closed otherwise.
+ * period and lapses at its end; but when the payer holds another live recurring payment
+ * (paid for after the close), that one is extended by the period instead, so there are
+ * never two active periods. Under the payer's lock (`lockPayer`), before any row lock, so
+ * no checkout chooses a payment meanwhile. Runs in the caller's transaction when there is
+ * one. None only when the row is gone or ended otherwise (a renewal failure).
  */
 export const creditScheduledCharge =
   (repo: PaymentRepo, moneyRef: string) =>
@@ -776,28 +789,53 @@ export const creditScheduledCharge =
   ): Effect.Effect<Option.Option<AdvancedPeriod>, SqlError.SqlError> =>
     repo.transaction(
       Effect.gen(function* () {
+        yield* repo.lockPayer(charged.externalUserId);
         const locked = yield* repo.lockById(charged.id);
-        if (Option.isNone(locked)) {
+        if (
+          Option.isNone(locked) ||
+          !(isLive(locked.value) || closedByCancel(locked.value))
+        ) {
           return Option.none();
         }
-        const other = closedByCancel(locked.value)
-          ? yield* repo.findActiveRecurringByExternalUser(
-              locked.value.externalUserId,
-            )
-          : Option.none<Payment>();
-        const target = Option.match(other, {
-          onNone: () => charged.id,
-          onSome: (live) => live.id,
-        });
-        return yield* advanceLocked(repo, moneyRef, true)(
-          target,
-          charged.period,
-          at,
-          (row) =>
-            isLive(row) || (row.id === charged.id && closedByCancel(row)),
-        );
+        const target = isLive(locked.value)
+          ? locked.value.id
+          : yield* liveReplacement(repo, locked.value);
+        return yield* advanceLocked(
+          repo,
+          moneyRef,
+          true,
+          target === charged.id,
+        )(target, charged.period, at, () => true);
       }),
     );
+
+/**
+ * The payer's other live recurring payment for a charge whose own row `closed`: found,
+ * then locked and checked live again, since a refund or a lapse may close it before its
+ * lock (refunds take no payer lock). One that closed is never found again, so the search
+ * ends; with none left, the charged row itself (never money without a period).
+ */
+const liveReplacement = (
+  repo: PaymentRepo,
+  closed: Payment,
+): Effect.Effect<string, SqlError.SqlError> =>
+  repo.findActiveRecurringByExternalUser(closed.externalUserId).pipe(
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.succeed(closed.id),
+        onSome: (candidate) =>
+          repo
+            .lockById(candidate.id)
+            .pipe(
+              Effect.flatMap((relocked) =>
+                Option.exists(relocked, isLive)
+                  ? Effect.succeed(candidate.id)
+                  : liveReplacement(repo, closed),
+              ),
+            ),
+      }),
+    ),
+  );
 
 /**
  * Deferral (docs/23): grant N free days by pushing the paid-through anchor. The

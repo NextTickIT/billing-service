@@ -132,6 +132,18 @@ const cases: {
     expected: { kind: 'legacy', at: at('2026-12-16'), live: false },
   },
   {
+    role: 'the current extension of a payment no longer renewing keeps its dates and is marked as not live',
+    target: target({ live: false }),
+    refundAt: at('2026-12-16'),
+    expected: { kind: 'legacy', at: at('2026-12-16'), live: false },
+  },
+  {
+    role: 'an older extension of a payment no longer renewing changes nothing',
+    target: target({ live: false, extensionId: 'ext-a' }),
+    refundAt: at('2026-12-16'),
+    expected: { kind: 'none' },
+  },
+  {
     role: 'an order from before extensions that did not buy the current end changes nothing',
     target: target({ extensionId: null, legacyCurrent: false }),
     refundAt: at('2026-12-16'),
