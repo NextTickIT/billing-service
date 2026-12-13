@@ -19,7 +19,7 @@ import {
   type ScheduledApproval,
 } from '@/modules/charge/contracts.js';
 import type { PaymentRepo } from '@/modules/payment/data-access.js';
-import { advanceLocked, isLive } from '@/modules/payment/domain.js';
+import { creditScheduledCharge, isLive } from '@/modules/payment/domain.js';
 import { planRetry } from '@/modules/payment/retry.js';
 import { PAYMENT_ORDER_PREFIX } from '@/modules/payment/matcher.js';
 import type { WayForPayClient } from '@/modules/wayforpay/client.js';
@@ -303,14 +303,18 @@ const promptManual = (deps: SchedulerDeps, sub: Payment, now: Date) =>
   });
 
 /**
- * Record an Approved charge (tx 2): advance from the locked anchor and feed the success
+ * Record an Approved charge (tx 2), stamped with the moment its credit took the locks,
+ * after the provider answered, not the tick's (`creditScheduledCharge`): a refund or a
+ * checkout that landed while the charge was in flight comes before this success in every
+ * consumer's order (lead decision, Track B r2). Advance from the locked anchor and feed
+ * the success
  * back through the pipeline, committed together under the `scheduler.advance` claim on
  * this `orderReference` — a duplicate Approved for the same attempt replays instead of
  * advancing twice, and a crash can never credit the period without its money event.
  * A prolongation that committed after the charge is stacked on, never overwritten.
  */
 const recordApproved = (
-  { deps, state, now }: TickContext,
+  { deps, state }: TickContext,
   sub: Payment,
   orderReference: string,
   response: W4pChargeResponse,
@@ -318,18 +322,19 @@ const recordApproved = (
   deps
     .claimAdvance(orderReference)(
       Effect.gen(function* () {
-        const advanced = yield* advanceLocked(deps.subs, orderReference)(
-          sub.id,
-          sub.period,
-          now,
-          isLive,
-        );
-        const settlement = settlementOf(advanced, sub);
+        // Our own auto-charge only starts on a row with no cancel, so any cancel here
+        // arrived while it was in flight: it stays (the client's last act was cancelling).
+        // A row a refund or cancel closed meanwhile is still credited (never money without
+        // a period), or the payer's newer live payment is (`creditScheduledCharge`).
+        const { credited: advanced, at: approvedAt } =
+          yield* creditScheduledCharge(deps.subs, orderReference)(sub);
+        const settlement = settlementOf(advanced, sub, approvedAt);
         yield* deps.ingest(
           withSettlement(
-            chargeIncomingEvent(sub, orderReference, response, now),
+            chargeIncomingEvent(sub, orderReference, response, approvedAt),
             advanced,
             sub,
+            approvedAt,
           ),
         );
         // The ledger keeps what was credited, for a copy of this charge that the queue

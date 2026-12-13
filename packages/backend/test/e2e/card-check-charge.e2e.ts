@@ -434,6 +434,16 @@ const providerRefundSwallowed = async (
     'matched',
     'every copy settled by the card-check step',
   );
+  // B-B1 precondition: the 1 USD verify refund never reaches the refund revert, so the
+  // card-checked payment is neither marked refunded nor cancelled.
+  assert.equal(
+    await scalar(
+      http,
+      `SELECT "periodRefunded" || '|' || ("cancelRequestedAt" IS NULL) FROM payments WHERE "externalUserId" = 'sp:cr-ok'`,
+    ),
+    'false|true',
+    'the payment is untouched by the verify refund',
+  );
 };
 
 const activationScenario: Scenario = {

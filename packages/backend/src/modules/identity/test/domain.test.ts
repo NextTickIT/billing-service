@@ -19,6 +19,7 @@ const die = () => Effect.die('unused');
 const unusedPayments: PaymentRepo = {
   findActiveRecurringByExternalUser: die,
   transaction: (effect) => effect,
+  lockPayer: () => Effect.void,
   lockById: die,
   findById: die,
   findDue: die,
@@ -29,6 +30,8 @@ const unusedPayments: PaymentRepo = {
   recordRetry: die,
   markRenewalFailed: die,
   findByExternalUser: die,
+  recordExtension: () => Effect.void,
+  resumeFacts: die,
   findByContactName: die,
   listAll: die,
   requestCancel: die,

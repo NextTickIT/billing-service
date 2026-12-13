@@ -523,6 +523,8 @@ const KINDS: readonly (readonly [
       orderReference: 'chk_1',
       originalEventId: 'evt_w4pcb:chk_1|Approved:succeeded',
       reason: 'Refunded by merchant',
+      periodEnd: '2026-03-20T00:00:00.000Z',
+      cancelled: true,
     },
     'payment_refunded',
     {
@@ -535,6 +537,9 @@ const KINDS: readonly (readonly [
       amount: 223750,
       order_reference: 'chk_1',
       original_event_id: 'evt_w4pcb:chk_1|Approved:succeeded',
+      subscription_id: SUBSCRIPTION,
+      period_end: '2026-03-20T00:00:00.000Z',
+      cancelled: true,
       ...SUBJECT,
     },
   ],
@@ -721,6 +726,30 @@ describe('crmBody — the CRM catalog', () => {
       ).not.toThrow();
     },
   );
+});
+
+describe('crmBody — payment_refunded', () => {
+  it('posts a refund stored before billing reported the payment without a period end or a cancel', () => {
+    const body = wire(
+      event({
+        name: 'payment_refunded',
+        aggregateId: SUBSCRIPTION,
+        payload: {
+          amount: 223750,
+          currency: 0,
+          source: 'wayforpay_callback',
+          orderReference: 'chk_1',
+          originalEventId: 'evt_w4pcb:chk_1|Approved:succeeded',
+        },
+      }),
+    );
+
+    expect(body).toMatchObject({
+      payload: { subscription_id: SUBSCRIPTION },
+    });
+    expect(body).not.toHaveProperty('payload.period_end');
+    expect(body).not.toHaveProperty('payload.cancelled');
+  });
 });
 
 describe('crmBody — what the payload carries', () => {

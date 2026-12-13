@@ -13,6 +13,7 @@ import {
   Effect,
   Logger,
   type ManagedRuntime,
+  Clock,
   Schema,
 } from 'effect';
 
@@ -291,6 +292,32 @@ export const withWorker = async (
   }
 };
 
+/**
+ * Run `effect` with the clock reading `at`: a scheduler tick on its rows' due date, not on
+ * the day the suite runs — a renewal credited once quarantine has begun counts from the
+ * charge (docs/35), so a fixture's dates must be "now" for it.
+ */
+export const onDate =
+  (at: Date) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(Effect.clock, (real) =>
+      effect.pipe(
+        Effect.withClock<Clock.Clock>({
+          [Clock.ClockTypeId]: Clock.ClockTypeId,
+          unsafeCurrentTimeMillis: () => at.getTime(),
+          // Read on each call: a scenario moves the clock mid-tick with `at.setTime`
+          // (the provider answering later than the tick began).
+          currentTimeMillis: Effect.sync(() => at.getTime()),
+          unsafeCurrentTimeNanos: () => BigInt(at.getTime()) * 1_000_000n,
+          currentTimeNanos: Effect.sync(
+            () => BigInt(at.getTime()) * 1_000_000n,
+          ),
+          // Sleeps stay real: only the date the tick reads is fixed.
+          sleep: (duration) => real.sleep(duration),
+        }),
+      ),
+    );
+
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
 export const P4W = 28 * DAY;
@@ -329,21 +356,27 @@ export const seedSub = (subs: PaymentRepo, s: SubSeed) =>
 /**
  * The scheduler's approval of `orderReference` committed — the credited advance and its
  * ledger record, as `recordApproved` writes them — without its own receipt copy: the copy
- * a scenario ingests (a callback, the poller's) is the one the queue takes.
+ * a scenario ingests (a callback, the poller's) is the one the queue takes. Approved at
+ * the scenario's clock (`onDate` sets it), which both the credit and the stamp use.
  */
 export const recordApproval = (
   sub: Pick<Payment, 'id' | 'period' | 'method'>,
   orderReference: string,
 ) =>
-  Effect.flatMap(SqlClient.SqlClient, (sql) =>
-    ledgerClaimAdvance(sql)(orderReference)(
-      advanceLocked(makePaymentRepo(sql), orderReference)(
-        sub.id,
-        sub.period,
-        new Date(),
-        isLive,
-      ).pipe(
-        Effect.map((advanced) => ({ settlement: settlementOf(advanced, sub) })),
+  Effect.all([SqlClient.SqlClient, Clock.currentTimeMillis]).pipe(
+    Effect.flatMap(([sql, nowMs]) =>
+      ledgerClaimAdvance(sql)(orderReference)(
+        // As the scheduler credits: any cancel present stays.
+        advanceLocked(makePaymentRepo(sql), orderReference, true)(
+          sub.id,
+          sub.period,
+          new Date(nowMs),
+          isLive,
+        ).pipe(
+          Effect.map((advanced) => ({
+            settlement: settlementOf(advanced, sub, new Date(nowMs)),
+          })),
+        ),
       ),
     ),
   );

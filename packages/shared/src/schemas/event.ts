@@ -129,6 +129,11 @@ const succeededPayload = {
   // `nextPaymentDate` do (an operator bind is true with both null). Optional: an event
   // stored before the field existed lacks it, and a consumer reads its absence as unknown.
   creditsPeriod: Schema.optional(Schema.Boolean),
+  // Present (true) only when billing credited this charge and kept a pending cancel: our
+  // scheduled charge was at the provider when the client cancelled or a refund closed the
+  // payment. The period is paid, then the payment lapses at `periodEnd` (docs/35).
+  // Absent on every other success.
+  cancelled: Schema.optional(Schema.Literal(true)),
 };
 
 export const InitialPaymentSucceededEvent = Schema.Struct({
@@ -510,8 +515,12 @@ export type CardChangeFailedEvent = Schema.Schema.Type<
  * refund per order: the id is keyed on the order, so the callback copy and the poller
  * copy of the same refund collapse in the outbox. `aggregateId` is the payment the
  * reversed charge was fixed to and `externalUserId` the user that charge was fixed to.
- * The payment itself is not changed. `amount` is what the provider reported on the
- * refund, in minor units; `originalEventId` is the id of the reversed success event.
+ * `amount` is what the provider reported on the refund, in minor units; `originalEventId`
+ * is the id of the reversed success event. When this refund took time back from the
+ * payment (docs/35), `periodEnd` (ISO) and `cancelled` are the payment as it stands
+ * after: the end it now runs to and whether a cancel is pending. Absent when the refund
+ * moved nothing (an older order, a later payment stacked on it, a repeated copy) and on
+ * refunds stored before billing reported them.
  */
 export const PaymentRefundedEvent = Schema.Struct({
   ...envelope,
@@ -524,6 +533,8 @@ export const PaymentRefundedEvent = Schema.Struct({
     orderReference: Schema.String,
     originalEventId: Schema.String,
     reason: Schema.optional(Schema.String),
+    periodEnd: Schema.optional(Schema.String),
+    cancelled: Schema.optional(Schema.Boolean),
   }),
 });
 

@@ -81,6 +81,7 @@ const sessionWith = (promo: CheckoutPromo | null): CheckoutSession => ({
 const deadPayments: PaymentRepo = {
   findActiveRecurringByExternalUser: () => Effect.die('unused'),
   transaction: (effect) => effect,
+  lockPayer: () => Effect.void,
   lockById: () => Effect.die('unused'),
   findById: () => Effect.die('unused'),
   findDue: () => Effect.die('unused'),
@@ -91,6 +92,8 @@ const deadPayments: PaymentRepo = {
   recordRetry: () => Effect.die('unused'),
   markRenewalFailed: () => Effect.die('unused'),
   findByExternalUser: () => Effect.die('unused'),
+  recordExtension: () => Effect.void,
+  resumeFacts: () => Effect.die('unused'),
   findByContactName: () => Effect.die('unused'),
   listAll: () => Effect.die('unused'),
   requestCancel: () => Effect.die('unused'),
@@ -116,6 +119,7 @@ const insertedFor = (promo: CheckoutPromo | null) =>
       ...deadPayments,
       // A brand-new subscriber: nothing to extend, so the applier inserts.
       findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
+      findByExternalUser: () => Effect.succeed([]),
       insert: (input) =>
         Effect.sync(() => {
           inserted = input;

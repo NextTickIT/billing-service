@@ -41,10 +41,12 @@ import {
   makeChargeRepo,
   type ChargeRepo,
   type QuarantinedRefund,
+  type RevertedPeriod,
   type SettledOriginal,
 } from '@/modules/charge/data-access.js';
 import { Outbox } from '@/modules/outbox/domain.js';
 import { paymentReactivated } from '@/modules/payment/cancel.js';
+import { refundRevert } from '@/modules/payment/domain.js';
 import { PAYMENT_ORDER_PREFIX } from '@/modules/payment/matcher.js';
 import { WFP_REGULAR_MARKER } from '@/modules/wayforpay/contracts.js';
 
@@ -136,6 +138,7 @@ const succeededPayload = (
   ...(prolongation.cardCheckFirstCharge === true
     ? { cardCheckFirstCharge: true as const }
     : {}),
+  ...(prolongation.cancelled === true ? { cancelled: true as const } : {}),
 });
 
 /** initial_payment_succeeded — a first checkout payment (match kind 'checkout'). */
@@ -443,12 +446,17 @@ export type RefundableOriginal = SettledOriginal & {
 
 /**
  * payment_refunded — the provider returned money for a settled order (docs/34). The user
- * and the payment are the reversed charge's fixation; the payment itself is not changed.
- * `amount` is the magnitude the provider reported on the refund row.
+ * and the payment are the reversed charge's fixation. The event itself changes nothing;
+ * `revertRefundedPeriod` takes the time back before it is published (docs/35), and
+ * `reverted` is the payment as that left it — `periodEnd` and `cancelled` — so the CRM
+ * reads billing's dates instead of mirroring the extensions. None when the refund moved
+ * nothing: both keys are then absent. `amount` is the magnitude the provider reported on
+ * the refund row.
  */
 export const paymentRefunded = (
   event: Charge,
   original: RefundableOriginal,
+  reverted: Option.Option<RevertedPeriod> = Option.none(),
 ): PaymentRefundedEvent => ({
   id: refundEventId(event.externalRef),
   name: 'payment_refunded',
@@ -463,6 +471,13 @@ export const paymentRefunded = (
     orderReference: event.externalRef,
     originalEventId: eventId(original.idemKey, 'succeeded'),
     ...refundReason(event.payload),
+    ...Option.match(reverted, {
+      onNone: () => ({}),
+      onSome: (r) => ({
+        periodEnd: r.periodEnd.toISOString(),
+        cancelled: r.cancelled,
+      }),
+    }),
   },
 });
 
@@ -583,10 +598,18 @@ const recordMatchedSuccess = (
       );
     }
     yield* deps.publish(
-      paymentSucceeded(event, match, {
-        ...applied,
-        ...(first ? { cardCheckFirstCharge: true } : {}),
-      }),
+      paymentSucceeded(
+        // A scheduled charge's success happened when the provider approved it, which
+        // its receipt's own time (the charge's start) does not say.
+        applied.approvedAt === undefined
+          ? event
+          : { ...event, occurredAt: applied.approvedAt },
+        match,
+        {
+          ...applied,
+          ...(first ? { cardCheckFirstCharge: true } : {}),
+        },
+      ),
     );
     const migrated = subscriptionMigrated(event, match, applied);
     if (migrated !== null) {
@@ -685,10 +708,54 @@ const recordCardChange = (
   });
 
 /**
+ * Take back what the refunded order bought (`refundRevert`, OPERATOR 2026-12-11), under
+ * the payment's row lock, before the refund is published: the payment returns to the end
+ * before that order's extension, or lapses at the refund. Decided by which extension is
+ * current, so a refund of an older order, or one a newer payment stacked on, changes
+ * nothing. Returns the payment as the revert left it; None when nothing moved.
+ */
+const revertRefundedPeriod = (
+  deps: HandleDeps,
+  refund: Charge,
+  original: RefundableOriginal,
+): Effect.Effect<Option.Option<RevertedPeriod>, SqlError.SqlError> =>
+  deps.repo
+    .lockRefundTarget(
+      original.paymentId,
+      refund.externalRef,
+      eventId(original.idemKey, 'succeeded'),
+    )
+    .pipe(
+      Effect.flatMap((found) => {
+        const revert = Option.match(found, {
+          onNone: () => ({ kind: 'none' }) as const,
+          onSome: (target) => refundRevert(target, refund.occurredAt),
+        });
+        return revert.kind === 'none'
+          ? Effect.succeed(Option.none())
+          : deps.repo.applyRefundRevert(original.paymentId, revert).pipe(
+              Effect.tap(() =>
+                Effect.logInfo(`REFUND_REVERT ${revert.kind}`).pipe(
+                  Effect.annotateLogs('paymentId', original.paymentId),
+                ),
+              ),
+              // A legacy refund of a payment that no longer renews reports nothing: the
+              // CRM keeps the contact's dates (no cleared paid-until, no fresh quarantine).
+              Effect.map((reverted) =>
+                revert.kind === 'legacy' && !revert.live
+                  ? Option.none()
+                  : Option.some(reverted),
+              ),
+            );
+      }),
+    );
+
+/**
  * A refund (docs/34). No matcher accepts one: it is reported against the order's settled,
  * fixed success, read under the order lock. Its quarantine row, if an earlier run left
  * one, is closed. A refund with no such original, or whose original was bound without a
- * payment (D11), is quarantined as any unknown charge.
+ * payment (D11), is quarantined as any unknown charge. The payment loses the time the
+ * refunded money bought (`revertRefundedPeriod`).
  */
 const recordRefund = (
   deps: HandleDeps,
@@ -712,7 +779,12 @@ const recordRefund = (
     const stored = yield* deps.repo.eventStored(
       refundEventId(event.externalRef),
     );
-    yield* deps.publish(paymentRefunded(event, refundable));
+    // A copy of a refund already reported takes nothing back a second time: the
+    // payment may have been paid again since.
+    const reverted = stored
+      ? Option.none()
+      : yield* revertRefundedPeriod(deps, event, refundable);
+    yield* deps.publish(paymentRefunded(event, refundable, reverted));
     yield* deps.repo.resolveQuarantineByRefund(incomingId);
     yield* deps.repo.setMatchResult(incomingId, 'matched');
     return stored ? ('duplicate' as const) : ('emitted' as const);

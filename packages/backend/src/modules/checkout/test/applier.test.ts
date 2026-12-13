@@ -36,6 +36,7 @@ const event: Charge = {
 const unusedSubs: PaymentRepo = {
   findActiveRecurringByExternalUser: () => Effect.die('unused'),
   transaction: (effect) => effect,
+  lockPayer: () => Effect.void,
   lockById: () => Effect.die('unused'),
   findById: () => Effect.die('unused'),
   findDue: () => Effect.die('unused'),
@@ -46,6 +47,9 @@ const unusedSubs: PaymentRepo = {
   recordRetry: () => Effect.die('unused'),
   markRenewalFailed: () => Effect.die('unused'),
   findByExternalUser: () => Effect.die('unused'),
+  recordExtension: () => Effect.void,
+  resumeFacts: () =>
+    Effect.succeed({ refunded: false, unpaidCardCheck: false }),
   findByContactName: () => Effect.die('unused'),
   listAll: () => Effect.die('unused'),
   requestCancel: () => Effect.die('unused'),
@@ -83,6 +87,7 @@ it.effect(
       const subs: PaymentRepo = {
         ...unusedSubs,
         findActiveRecurringByExternalUser: () => Effect.succeed(Option.none()),
+        findByExternalUser: () => Effect.succeed([]),
         insert: (input) =>
           Effect.sync(() => {
             insertedToken = input.recurringTokenRef;
@@ -312,6 +317,85 @@ it.effect(
 );
 
 it.effect(
+  "a settlement credited to the payer's newer payment with the cancel kept reports that payment, cancelled",
+  () =>
+    makeCheckoutApplier(
+      unusedSubs,
+      unusedCheckout,
+      legacyApproval,
+    )(
+      {
+        ...event,
+        settlement: {
+          period: 'P1M',
+          method: 0,
+          periodStart: new Date('2026-02-01T00:00:00Z'),
+          periodEnd: new Date('2026-03-01T00:00:00Z'),
+          nextPaymentDate: new Date('2026-03-01T00:00:00Z'),
+          metadata: null,
+          nextAmount: 30000,
+          paymentId: 'sub_newer',
+          cancelled: true,
+        },
+      },
+      {
+        matched: true,
+        kind: 'recurring',
+        subscriptionId: 'sub_x',
+        externalUserId: 'sp:1',
+        period: 'P1M',
+        method: 0,
+      },
+    ).pipe(
+      Effect.map((result) => {
+        expect(result).toMatchObject({
+          subscriptionId: 'sub_newer',
+          cancelled: true,
+        });
+      }),
+    ),
+);
+
+/** When the provider approved the scheduled charge, as the scheduler recorded it. */
+const APPROVED_AT = new Date('2026-03-01T00:07:00Z');
+
+it.effect(
+  "a settlement reports the scheduler's approval moment, which the success is stamped with whichever copy settles",
+  () =>
+    makeCheckoutApplier(
+      unusedSubs,
+      unusedCheckout,
+      legacyApproval,
+    )(
+      {
+        ...event,
+        settlement: {
+          period: 'P1M',
+          method: 0,
+          periodStart: new Date('2026-02-01T00:00:00Z'),
+          periodEnd: new Date('2026-03-01T00:00:00Z'),
+          nextPaymentDate: new Date('2026-03-01T00:00:00Z'),
+          metadata: null,
+          nextAmount: 30000,
+          approvedAt: APPROVED_AT,
+        },
+      },
+      {
+        matched: true,
+        kind: 'recurring',
+        subscriptionId: 'sub_x',
+        externalUserId: 'sp:1',
+        period: 'P1M',
+        method: 0,
+      },
+    ).pipe(
+      Effect.map((result) => {
+        expect(result).toMatchObject({ approvedAt: APPROVED_AT });
+      }),
+    ),
+);
+
+it.effect(
   'a settlement queued before it carried a next amount reports the amount as unknown',
   () =>
     makeCheckoutApplier(
@@ -367,6 +451,13 @@ const owingPayment: Payment = {
   updatedAt: new Date(0),
 };
 
+/** An arrears charge paid inside the owed end's past due (before quarantine at its end +
+ * 14 d, docs/35), so the credited period stacks on that end. */
+const arrearsEvent: Charge = {
+  ...event,
+  occurredAt: new Date('2026-01-10T00:00:00Z'),
+};
+
 const owedCardChange: Match = {
   matched: true,
   kind: 'card_change',
@@ -398,6 +489,7 @@ it.effect(
           }),
         // A card change now also records the destination method (Card); a no-op here.
         setMethod: () => Effect.void,
+        lockPayer: () => Effect.void,
         lockById: () => Effect.succeed(Option.some(owingPayment)),
         advanceAfterSuccess: () =>
           Effect.sync(() => {
@@ -413,7 +505,10 @@ it.effect(
             return won;
           }),
       };
-      const owedEvent: Charge = { ...event, payload: { recToken: 'newtok' } };
+      const owedEvent: Charge = {
+        ...arrearsEvent,
+        payload: { recToken: 'newtok' },
+      };
       const applier = makeCheckoutApplier(subs, checkout, legacyApproval);
 
       const first = yield* applier(owedEvent, owedCardChange);
@@ -542,7 +637,9 @@ it.effect.each([
         // race, so both paths are covered by returning the dead row from the lock.
         findActiveRecurringByExternalUser: () =>
           Effect.succeed(Option.some(dead)),
+        lockPayer: () => Effect.void,
         lockById: () => Effect.succeed(Option.some(dead)),
+        findByExternalUser: () => Effect.succeed([dead]),
         insert: (input) =>
           Effect.sync(() => {
             inserted = { ...input };
@@ -589,6 +686,7 @@ const cardChangeRepo = (status: PaymentStatus) => {
     updateToken: () => Effect.void,
     setMethod: () => Effect.void,
     clearToken: () => Effect.void,
+    lockPayer: () => Effect.void,
     lockById: () => Effect.succeed(Option.some({ ...owingPayment, status })),
     findById: () => Effect.succeed(Option.some({ ...owingPayment, status })),
     advanceAfterSuccess: (_id, anchor) =>
@@ -616,7 +714,7 @@ it.effect(
       // The row now renews P1M (owingPayment.period); the arrears session was minted P4W.
       const { applier, advances } = cardChangeRepo(PaymentStatus.Active);
 
-      const result = yield* applier(event, {
+      const result = yield* applier(arrearsEvent, {
         ...owedCardChange,
         period: 'P4W',
       });
@@ -709,6 +807,7 @@ it.effect(
         transaction: savepoint.transaction,
         findActiveRecurringByExternalUser: () =>
           Effect.succeed(Option.some(live)),
+        lockPayer: () => Effect.void,
         lockById: () => Effect.succeed(Option.some(live)),
       };
       let claimed = 0;

@@ -31,6 +31,7 @@ const sub: Payment = {
 const die = () => Effect.die('unused');
 const repo = (found: Payment | null): PaymentRepo => ({
   transaction: (effect) => effect,
+  lockPayer: () => Effect.void,
   lockById: () => Effect.die('unused'),
   findById: () =>
     Effect.succeed(found === null ? Option.none() : Option.some(found)),
@@ -43,6 +44,8 @@ const repo = (found: Payment | null): PaymentRepo => ({
   recordRetry: die,
   markRenewalFailed: die,
   findByExternalUser: die,
+  recordExtension: () => Effect.void,
+  resumeFacts: die,
   findByContactName: die,
   listAll: die,
   requestCancel: die,

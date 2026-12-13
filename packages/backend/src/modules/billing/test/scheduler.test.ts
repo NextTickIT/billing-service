@@ -37,8 +37,9 @@ const config: SchedulerConfig = {
   payNowClaimGraceSeconds: 3600,
 };
 
-/** "Now" for every tick: after every fixture's due date, so `findDue`'s rows are due. */
-const NOW = new Date('2026-03-01T00:00:00Z');
+/** "Now" for every tick: after every fixture's due date, so `findDue`'s rows are due, and
+ * on the base row's last retry day (its end + 7 d), before quarantine (docs/35). */
+const NOW = new Date('2026-02-08T00:00:00Z');
 
 const baseSub: Payment = {
   id: 'sub-1',
@@ -119,6 +120,7 @@ const makeSubsMock = (
 ): PaymentRepo => ({
   findDue: () => Effect.succeed(due),
   findUpcomingForNotice: () => Effect.succeed([]),
+  lockPayer: () => Effect.void,
   lockById: (id) => Effect.sync(() => Option.fromNullable(rows.get(id))),
   advanceAfterSuccess: (id, anchor) =>
     Effect.sync(() => {
@@ -149,6 +151,9 @@ const makeSubsMock = (
   insert: die,
   extend: die,
   findByExternalUser: die,
+  recordExtension: () => Effect.void,
+  resumeFacts: () =>
+    Effect.succeed({ refunded: false, unpaidCardCheck: false }),
   findByContactName: die,
   listAll: die,
   requestCancel: die,
@@ -424,7 +429,91 @@ it.effect(
         metadata: { planCode: 'half_year' },
         // The card stays on file, so the next renewal autocharges the row's price again.
         nextAmount: 30000,
+        // Credited to the payment it charged.
+        paymentId: 'sub-1',
+        // Approved when the tick charged (the provider answered at once).
+        approvedAt: NOW,
       });
+    }),
+);
+
+/** When the provider approved a charge it took a while to answer: after the tick began. */
+const APPROVED_LATER = new Date('2026-02-08T00:07:00Z');
+
+it.effect(
+  "an approved charge is stamped with the provider's approval, not the tick's start",
+  () =>
+    Effect.gen(function* () {
+      const { deps, calls } = makeDeps(baseSub);
+      const slow: SchedulerDeps = {
+        ...deps,
+        client: {
+          charge: (request) =>
+            TestClock.setTime(APPROVED_LATER.getTime()).pipe(
+              Effect.andThen(deps.client.charge(request)),
+            ),
+        },
+      };
+
+      yield* tick(slow);
+
+      expect(calls.ingested[0]?.occurredAt).toEqual(APPROVED_LATER);
+      expect(calls.ingested[0]?.settlement?.approvedAt).toEqual(APPROVED_LATER);
+    }),
+);
+
+/** When the credit got each of its locks, in order, after the provider approved: each
+ * waited on another writer holding it. */
+const PAYER_LOCKED = new Date('2026-02-08T00:07:00Z');
+const CHARGED_LOCKED = new Date('2026-02-08T00:08:00Z');
+const REPLACEMENT_LOCKED = new Date('2026-02-08T00:09:00Z');
+
+/** The payer's live payment bought after a cancel closed the charged one mid-charge. */
+const replacement: Payment = { ...baseSub, id: 'sub-2' };
+
+it.effect(
+  "an approved charge is stamped once its credit holds every lock: the payer's, the charged row's and the replacement's",
+  () =>
+    Effect.gen(function* () {
+      let approved = false;
+      const { deps, calls, rows } = makeDeps(baseSub, {
+        duringCharge: (r) => {
+          approved = true;
+          r.set('sub-1', {
+            ...baseSub,
+            status: PaymentStatus.Cancelled,
+            cancelRequestedAt: NOW,
+          });
+          r.set('sub-2', replacement);
+        },
+      });
+      const lockedAt: Record<string, Date> = {
+        'sub-1': CHARGED_LOCKED,
+        'sub-2': REPLACEMENT_LOCKED,
+      };
+      const waiting: SchedulerDeps = {
+        ...deps,
+        subs: {
+          ...deps.subs,
+          lockPayer: () =>
+            approved ? TestClock.setTime(PAYER_LOCKED.getTime()) : Effect.void,
+          lockById: (id) =>
+            (approved && lockedAt[id] !== undefined
+              ? TestClock.setTime(lockedAt[id].getTime())
+              : Effect.void
+            ).pipe(Effect.andThen(deps.subs.lockById(id))),
+          findActiveRecurringByExternalUser: () =>
+            Effect.sync(() => Option.fromNullable(rows.get('sub-2'))),
+        },
+      };
+
+      yield* tick(waiting);
+
+      expect(calls.ingested[0]?.settlement?.paymentId).toBe('sub-2');
+      expect(calls.ingested[0]?.occurredAt).toEqual(REPLACEMENT_LOCKED);
+      expect(calls.ingested[0]?.settlement?.approvedAt).toEqual(
+        REPLACEMENT_LOCKED,
+      );
     }),
 );
 
@@ -552,7 +641,7 @@ it.effect(
       };
       const { deps, calls } = makeDeps(sub);
 
-      yield* tick(deps);
+      yield* tick(deps, makeSchedulerState(), new Date('2026-02-16T00:00:00Z'));
 
       // Advances from the anchor (2026-02-15) → 2026-03-15
       expect(
@@ -1201,6 +1290,7 @@ const settlingAtLock = (
     ...made.deps,
     subs: {
       ...made.deps.subs,
+      lockPayer: () => Effect.void,
       lockById: (id) =>
         Effect.suspend(() => {
           locks += 1;

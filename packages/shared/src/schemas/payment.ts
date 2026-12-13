@@ -150,6 +150,15 @@ export type CreatePayment = Schema.Schema.Type<typeof CreatePayment>;
 export const RETRY_SCHEDULE_DAYS = [0, 1, 3, 5, 7] as const;
 
 /**
+ * Days after an unpaid paid-through end of the subscriber's grace, then of past due
+ * (OPERATOR 2026-12-11). A new checkout paid inside both still extends from the old end,
+ * as the CRM counts it; quarantine starts after them. Not the `PastDue` status, which is
+ * the retry ladder.
+ */
+export const RENEWAL_GRACE_DAYS = 7;
+export const RENEWAL_PAST_DUE_DAYS = 7;
+
+/**
  * A completed charge fixation — a successful incoming payment event that has
  * been matched and recorded against a Payment. `source` is the provider-agnostic
  * label (e.g. 'wayforpay'); `occurredAt` is when the charge occurred at the provider.

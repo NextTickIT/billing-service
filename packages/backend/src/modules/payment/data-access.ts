@@ -57,6 +57,26 @@ export interface AdvanceAnchor {
  * other repos; columns are the shared field names verbatim. `extend`/`advanceAfter
  * Success` reset the retry state (a good payment restores standing).
  */
+/**
+ * Why a payment's end may not be resumed or stacked on (OPERATOR 2026-12-11). `refunded`:
+ * a refund took back the money behind the time ending there (`periodRefunded`), so that
+ * time never resumes. `unpaidCardCheck`: a card check created the payment and it never
+ * took money — its end was the date the payer was paid elsewhere until, not time billing
+ * sold.
+ */
+export interface ResumeFacts {
+  readonly refunded: boolean;
+  readonly unpaidCardCheck: boolean;
+}
+
+/** An order's money moved a payment's end from `endBefore` (null: the order created the
+ * row) to `endAfter` (`PaymentRepo.recordExtension`). */
+export interface ExtensionInput {
+  readonly orderRef: string;
+  readonly endBefore: Date | null;
+  readonly endAfter: Date;
+}
+
 export interface PaymentRepo {
   /** Run `effect` in one transaction; nested calls become savepoints. */
   readonly transaction: <A, E, R>(
@@ -115,6 +135,16 @@ export interface PaymentRepo {
   readonly lockById: (
     id: string,
   ) => Effect.Effect<Option.Option<Payment>, SqlError.SqlError>;
+  /**
+   * Serialise the writers that choose a payer's recurring payment (a recurring checkout,
+   * the credit of an approved scheduled charge) on a transaction-scoped advisory lock,
+   * taken before any payment row lock. Two of them can then never both find "no live
+   * payment" and leave two Active rows. Keyed apart from the checkout-session lock on the
+   * same id, which a settlement may already hold. Meaningless outside a transaction.
+   */
+  readonly lockPayer: (
+    externalUserId: string,
+  ) => Effect.Effect<void, SqlError.SqlError>;
   /** Payments due to be charged now (active or in the retry window). */
   readonly findDue: (
     now: Date,
@@ -132,9 +162,17 @@ export interface PaymentRepo {
     id: string,
     input: ExtendPayment,
   ) => Effect.Effect<void, SqlError.SqlError>;
+  /**
+   * The write of a credited renewal or arrears charge: the anchors, Active, dunning reset,
+   * and a pending cancel withdrawn — the client paying un-cancels, as a paid prolongation
+   * does (OPERATOR 2026-12-11). With `keepCancel`, any cancel present is kept: our own
+   * auto-charge only starts on a row with none, so a cancel there now arrived while the
+   * charge was in flight, and the client's last act was cancelling.
+   */
   readonly advanceAfterSuccess: (
     id: string,
     anchor: AdvanceAnchor,
+    keepCancel?: boolean,
   ) => Effect.Effect<void, SqlError.SqlError>;
   readonly recordRetry: (
     id: string,
@@ -146,6 +184,23 @@ export interface PaymentRepo {
   readonly findByExternalUser: (
     externalUserId: string,
   ) => Effect.Effect<readonly Payment[], SqlError.SqlError>;
+  /**
+   * What decides whether a checkout may resume the payment's `currentPeriodEnd`. See
+   * `ResumeFacts`.
+   */
+  readonly resumeFacts: (
+    id: string,
+  ) => Effect.Effect<ResumeFacts, SqlError.SqlError>;
+  /**
+   * Record that `ext.orderRef`'s money bought the payment's current end (docs/35): a
+   * `payment_extensions` row chained to the extension current before it, made current,
+   * and the period no longer refunded. A second record of the same order is a no-op.
+   * Called in the crediting transaction, after the write that moved the end.
+   */
+  readonly recordExtension: (
+    id: string,
+    ext: ExtensionInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
   /** Payments whose cached contact name/username/email/phone matches the query
    * (case-insensitive substring) — the operator's search-by-name. */
   readonly findByContactName: (
@@ -309,6 +364,11 @@ const lockById = (sql: SqlClient.SqlClient) => (id: string) =>
     SELECT ${sql.unsafe(COLUMNS)} FROM payments WHERE id = ${id} FOR UPDATE
   `.pipe(Effect.map((rows) => Option.fromNullable(rows[0])));
 
+const lockPayer = (sql: SqlClient.SqlClient) => (externalUserId: string) =>
+  sql`SELECT pg_advisory_xact_lock(hashtext(${`payer:${externalUserId}`}))`.pipe(
+    Effect.asVoid,
+  );
+
 const findDue = (sql: SqlClient.SqlClient) => (now: Date, limit: number) =>
   sql<Payment>`
     SELECT ${sql.unsafe(COLUMNS)} FROM payments
@@ -364,14 +424,19 @@ const extend =
   };
 
 const advanceAfterSuccess =
-  (sql: SqlClient.SqlClient) => (id: string, anchor: AdvanceAnchor) =>
+  (sql: SqlClient.SqlClient) =>
+  (id: string, anchor: AdvanceAnchor, keepCancel = false) =>
     sql`
       UPDATE payments
       SET status = ${PaymentStatus.Active},
           "currentPeriodStart" = ${anchor.currentPeriodStart},
           "currentPeriodEnd" = ${anchor.currentPeriodEnd},
           "nextPaymentDate" = ${anchor.nextPaymentDate},
-          "firstFailureAt" = NULL, "retryAttempt" = 0, "updatedAt" = now()
+          "firstFailureAt" = NULL, "retryAttempt" = 0,
+          "cancelRequestedAt" = CASE
+            WHEN ${keepCancel} THEN "cancelRequestedAt"
+          END,
+          "updatedAt" = now()
       WHERE id = ${id}
     `.pipe(Effect.asVoid);
 
@@ -399,6 +464,18 @@ const findByExternalUser =
       WHERE "externalUserId" = ${externalUserId}
       ORDER BY "createdAt" DESC
     `;
+
+const resumeFacts = (sql: SqlClient.SqlClient) => (id: string) =>
+  sql<ResumeFacts>`
+    SELECT "periodRefunded" AS refunded,
+      ("firstCharge" = 'card_check' AND "firstMoneyAt" IS NULL) AS "unpaidCardCheck"
+    FROM payments
+    WHERE id = ${id}
+  `.pipe(
+    Effect.map(
+      (rows) => rows[0] ?? { refunded: false, unpaidCardCheck: false },
+    ),
+  );
 
 const findByContactName = (sql: SqlClient.SqlClient) => (query: string) => {
   const like = `%${query}%`;
@@ -615,6 +692,25 @@ const deferCharge =
       WHERE id = ${id} AND status = ${PaymentStatus.Active} AND "retryAttempt" = 0
     `.pipe(Effect.asVoid);
 
+// The previous extension is read in the INSERT's own snapshot, before the UPDATE
+// re-points the row; the casts type the parameters of an INSERT ... SELECT.
+const recordExtension =
+  (sql: SqlClient.SqlClient) => (id: string, ext: ExtensionInput) =>
+    sql`
+      WITH ext AS (
+        INSERT INTO payment_extensions
+          ("paymentId", "orderRef", "endBefore", "endAfter", "previousExtensionId")
+        SELECT id, ${ext.orderRef}::text, ${ext.endBefore}::timestamptz,
+               ${ext.endAfter}::timestamptz, "currentExtensionId"
+        FROM payments WHERE id = ${id}
+        ON CONFLICT ("paymentId", "orderRef") DO NOTHING
+        RETURNING id, "paymentId"
+      )
+      UPDATE payments p
+      SET "currentExtensionId" = ext.id, "periodRefunded" = false
+      FROM ext WHERE p.id = ext."paymentId"
+    `.pipe(Effect.asVoid);
+
 const markFirstMoney =
   (sql: SqlClient.SqlClient) => (id: string, ref: string) =>
     sql`
@@ -758,7 +854,10 @@ export const makePaymentRepo = (sql: SqlClient.SqlClient): PaymentRepo => ({
   findActiveRecurringByExternalUser: findActiveRecurringByExternalUser(sql),
   findUpcomingForNotice: findUpcomingForNotice(sql),
   findById: findById(sql),
+  resumeFacts: resumeFacts(sql),
+  recordExtension: recordExtension(sql),
   lockById: lockById(sql),
+  lockPayer: lockPayer(sql),
   findDue: findDue(sql),
   insert: insert(sql),
   extend: extend(sql),

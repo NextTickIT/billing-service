@@ -9,6 +9,7 @@ import {
   drain,
   type EffectScenario,
   expectRows,
+  onDate,
   registerHandlers,
   withWorker,
 } from '@/modules/charge/test/e2e-harness.js';
@@ -69,7 +70,7 @@ const seedDueAndCharge = Effect.gen(function* () {
       upcomingChargeNoticeDays: [],
       payNowClaimGraceSeconds: 3600,
     },
-  );
+  ).pipe(onDate(new Date('2026-01-01T00:00:00Z')));
 });
 
 const succeededField = (field: string) =>
