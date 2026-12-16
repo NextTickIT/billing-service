@@ -572,7 +572,13 @@ describe('a re-mint never swaps the picked option', () => {
         options: [standard, twelveWeeks],
       }),
     ]);
-    const result = resolvePick(repo, sub({ status: PaymentStatus.PastDue }), 1);
+    // Picked in crypto, so the refusal is the dropped option, not the card rule.
+    const result = resolvePick(
+      repo,
+      sub({ status: PaymentStatus.PastDue }),
+      1,
+      PaymentMethod.Crypto,
+    );
     expect(leftTag(result)).toBe('OptionUnavailable');
     expect(writes).toEqual({ released: [], reissued: [], claimed: [] });
   });
@@ -590,7 +596,10 @@ describe('a re-mint never swaps the picked option', () => {
     expect(Either.isRight(result)).toBe(true);
     expect(writes.reissued).toHaveLength(1);
   });
+});
 
+describe('a re-mint never swaps the picked cycles', () => {
+  const lapsed = new Date(NOW - HOUR);
   const manual = (over: Partial<CheckoutSession> = {}) =>
     session({
       origin: 'manual_renewal',
@@ -601,18 +610,20 @@ describe('a re-mint never swaps the picked option', () => {
 
   test('a cycle option re-priced by the re-mint → OptionUnavailable', () => {
     const { repo, writes } = repoWith([manual()]);
-    expect(leftTag(resolvePick(repo, sub({ amount: 6000 }), 1))).toBe(
-      'OptionUnavailable',
-    );
+    expect(
+      leftTag(
+        resolvePick(repo, sub({ amount: 6000 }), 1, PaymentMethod.Crypto),
+      ),
+    ).toBe('OptionUnavailable');
     expect(writes.reissued).toEqual([]);
   });
 
   test('a cycle option re-minted in another currency → OptionUnavailable, nothing written', () => {
     const { repo, writes } = repoWith([manual()]);
     // The stored link is in currency 1; the live sub now bills in 0 at the same amount.
-    expect(leftTag(resolvePick(repo, sub({ currency: 0 }), 1))).toBe(
-      'OptionUnavailable',
-    );
+    expect(
+      leftTag(resolvePick(repo, sub({ currency: 0 }), 1, PaymentMethod.Crypto)),
+    ).toBe('OptionUnavailable');
     expect(writes).toEqual({ released: [], reissued: [], claimed: [] });
   });
 
@@ -677,5 +688,54 @@ describe('several cycles are crypto-only', () => {
     expect(writes.claimed).toEqual([
       { id: 'chk_old', method: PaymentMethod.Crypto },
     ]);
+  });
+});
+
+// The SendPulse renewal block sends caller options P4W / P12W / P24W; P12W and P24W are
+// several cycles too, so they are crypto-only like a renewal's `cycles`.
+describe('caller options of several cycles are crypto-only', () => {
+  const callerSession = () =>
+    session({
+      origin: null,
+      renewalOf: null,
+      options: [
+        standard,
+        { amount: 15000, period: 'P12W' },
+        { amount: 9000, period: 'P1M' },
+      ],
+    });
+  const P12W_OPTION = 1;
+  const P1M_OPTION = 2;
+
+  test('card picking P12W → OptionUnavailable, nothing written', () => {
+    const { repo, writes } = repoWith([callerSession()]);
+
+    const result = resolvePick(repo, null, P12W_OPTION, PaymentMethod.Card);
+
+    expect(Either.isLeft(result) && result.left).toMatchObject({
+      _tag: 'OptionUnavailable',
+      option: P12W_OPTION,
+    });
+    expect(writes).toEqual({ released: [], reissued: [], claimed: [] });
+  });
+
+  test('crypto picking P12W is claimed', () => {
+    const { repo, writes } = repoWith([callerSession()]);
+
+    const result = claimPick(repo, null, P12W_OPTION, PaymentMethod.Crypto);
+
+    expect(Either.isRight(result)).toBe(true);
+    expect(writes.claimed).toEqual([
+      { id: 'chk_old', method: PaymentMethod.Crypto },
+    ]);
+  });
+
+  test('card picking a period that is not whole 4-week cycles (P1M) is claimed', () => {
+    const { repo, writes } = repoWith([callerSession()]);
+
+    const result = claimPick(repo, null, P1M_OPTION, PaymentMethod.Card);
+
+    expect(Either.isRight(result)).toBe(true);
+    expect(writes.claimed).toHaveLength(1);
   });
 });

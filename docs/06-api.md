@@ -112,8 +112,10 @@ n × amount under ref `chk_<id>_c<n>`; a **card** subscription's link offers the
 cycle (OPERATOR decision 2026-12-16). The method stays locked to the subscription's, as
 before. The same rule holds for the pay-now link of an `upcoming_charge` notice, and on
 every page `/pay` refuses several cycles by card with 409 `option_unavailable` (a link
-minted before the rule, or a manual-renewal page where the payer picks card); the page
-shows several cycles only while crypto is picked.
+minted before the rule, a manual-renewal page where the payer picks card, or a caller
+option whose period is whole 4-week cycles beyond one — P8W, P12W, P24W, as the SendPulse
+renewal block sends them); the page shows such options only while crypto is picked. The
+link's default option is never refused.
 
 ### `POST /api/payment/apply-offer`
 

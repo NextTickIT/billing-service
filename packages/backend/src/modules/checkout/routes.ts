@@ -70,6 +70,7 @@ import {
   isSwitchShaped,
   type MethodChangePlan,
   type PickedOption,
+  pickCycles,
   pickOption,
   planMethodChange,
   prolongSession,
@@ -657,7 +658,7 @@ const eligiblePick = (
   method: PaymentMethod,
 ) =>
   Effect.tap(pickedOn(session, option), (picked) =>
-    cyclesPayableBy(method, picked.chosen.cycles)
+    cyclesPayableBy(method, pickCycles(picked))
       ? assertNotIntroOnLiveSub({ ...session, ...picked.chosen.terms }, live)
       : Effect.fail(new OptionUnavailable({ option: picked.index })),
   );

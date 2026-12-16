@@ -22,6 +22,8 @@ import {
   makeCheckoutMatcher,
   cyclesPayableBy,
   offeredCycles,
+  pickCycles,
+  pickOption,
   publicOptions,
   renewalCycles,
 } from '@/modules/checkout/domain.js';
@@ -504,5 +506,51 @@ describe('cycles by payment method', () => {
     ['crypto, six cycles', PaymentMethod.Crypto, 6, true],
   ])('%s → payable: %s', (_label, method, cycles, expected) => {
     expect(cyclesPayableBy(method, cycles)).toBe(expected);
+  });
+});
+
+describe('pickCycles: how many cycles a pick buys at once', () => {
+  const terms = {
+    amount: 5000,
+    period: 'P4W',
+    promo: null,
+    renewal: null,
+  };
+  const caller = {
+    ...terms,
+    options: [
+      { amount: 5000, period: 'P4W' },
+      { amount: 10000, period: 'P8W' },
+      { amount: 15000, period: 'P12W' },
+      { amount: 30000, period: 'P24W' },
+      { amount: 9000, period: 'P1M' },
+      { amount: 6000, period: 'P6W' },
+      { amount: 15500, period: 'P12W1D' },
+      { amount: 20000, period: 'P1Y8W' },
+    ],
+  };
+  const cycles = { ...terms, options: [{ cycles: 1 }, { cycles: 6 }] };
+
+  it.each([
+    ['the default caller option', caller, 0, 1],
+    ['a caller P8W', caller, 1, 2],
+    ['a caller P12W', caller, 2, 3],
+    ['a caller P24W', caller, 3, 6],
+    ['a caller P1M (not in weeks)', caller, 4, 1],
+    ['a caller P6W (not whole cycles)', caller, 5, 1],
+    ['a caller P12W1D (not whole cycles)', caller, 6, 1],
+    ['a caller P1Y8W (not whole cycles)', caller, 7, 1],
+    [
+      'the default pick of a P12W session',
+      { ...terms, period: 'P12W', options: null },
+      0,
+      1,
+    ],
+    ['a renewal of six cycles', cycles, 1, 6],
+    ['a session without options', { ...terms, options: null }, 0, 1],
+  ])('%s → %i', (_label, session, index, expected) => {
+    const picked = Option.getOrThrow(pickOption(session, index));
+
+    expect(pickCycles(picked)).toBe(expected);
   });
 });

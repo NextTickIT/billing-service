@@ -228,16 +228,17 @@ watch(
   },
 );
 
-// A card pays one cycle at a time (OPERATOR decision 2026-12-16): several cycles are on
-// offer only while crypto is picked. Entries keep the session's index, so `/pay` sends
-// the same option index the backend knows.
+// A card pays one cycle at a time (OPERATOR decision 2026-12-16): an option of several
+// cycles (a renewal's `cycles`, or a caller's P12W / P24W) is on offer only while crypto
+// is picked; the link's default always is. Entries keep the session's index, so `/pay`
+// sends the same option index the backend knows.
 const shownOptions = computed(() =>
   options.value
     .map((option, index) => ({ option, index }))
     .filter(
-      ({ option }) =>
-        option.cycles === null ||
-        option.cycles === 1 ||
+      ({ option, index }) =>
+        index === store.session?.defaultOption ||
+        (cyclesOf(option) ?? 1) <= 1 ||
         selectedMethod.value === PaymentMethod.Crypto,
     ),
 );
