@@ -324,7 +324,12 @@ const p1ThreeTicksOneSession: EffectScenario = {
       const cfg = withKnobs(config);
       const out = await run(
         Effect.gen(function* () {
-          const sub = yield* seed({ who: 'sp:p1', due: yield* kyivNoonIn(3) });
+          // Several cycles are a crypto offer (OPERATOR decision 2026-12-16).
+          const sub = yield* seed({
+            who: 'sp:p1',
+            due: yield* kyivNoonIn(3),
+            crypto: true,
+          });
           yield* Effect.repeatN(
             tick(cfg, newRecorder(), { noticeDays: [3] }),
             2,
@@ -352,6 +357,28 @@ const p2SingleCycle: EffectScenario = {
         Effect.gen(function* () {
           const seeded = yield* seed({
             who: 'sp:p2',
+            due: yield* kyivNoonIn(3),
+          });
+          yield* tick(cfg, newRecorder(), { noticeDays: [3] });
+          return seeded;
+        }),
+      );
+      await expectRows(query, [
+        [sessionsOf(sub.id, '(options IS NULL)::text'), 'true', 'no options'],
+        [noticeOf(sub.id, 'cycleOptions'), '[1]', 'one cycle offered'],
+      ]);
+    }),
+};
+
+const p2CardSingleCycle: EffectScenario = {
+  name: 'P2b: a card sub with the cycle knob at "1,3,6" gets the single-cycle link: no options, the notice offers [1]',
+  run: ({ config, query }) =>
+    withWorker(config, async (run) => {
+      const cfg = withKnobs(config);
+      const sub = await run(
+        Effect.gen(function* () {
+          const seeded = yield* seed({
+            who: 'sp:p2b',
             due: yield* kyivNoonIn(3),
           });
           yield* tick(cfg, newRecorder(), { noticeDays: [3] });
@@ -502,15 +529,17 @@ const p5MovedDueDate: EffectScenario = {
 // P6–P9: paying the link ahead of the due date, or not
 // ---------------------------------------------------------------------------------
 
-/** A sub due in two days with its pay-now link, paid `_c3` ahead of the due date. */
+/** A sub due in two days with its pay-now link, paid ahead of the due date: `_c3` for a
+ * crypto sub, the single cycle for a card sub (a card renews one cycle at a time). */
 const paidAhead = (cfg: AppConfig, seedOf: Seed, times = 1) =>
   Effect.gen(function* () {
     yield* registerHandlers;
     const sub = yield* seed(seedOf);
     const { sessionId } = yield* mint(cfg, sub);
-    const event = callback(`${sessionId}_c3`, new Date(), {
-      crypto: seedOf.crypto ?? false,
-    });
+    const crypto = seedOf.crypto ?? false;
+    const event = crypto
+      ? callback(`${sessionId}_c3`, new Date(), { crypto })
+      : callback(sessionId, new Date(), { amount: BASE_AMOUNT });
     yield* Effect.repeatN((yield* ChargePipeline).ingest(event), times - 1);
     yield* drain;
     return sub;
@@ -518,12 +547,12 @@ const paidAhead = (cfg: AppConfig, seedOf: Seed, times = 1) =>
 
 const inTwoDays = (): Date => new Date(Date.now() + 2 * DAY_MS);
 
-const succeededOf = (id: string) =>
-  `SELECT (payload->>'period') || '|' || (payload->>'cycles') || '|' || (payload->>'periodEnd')
+const succeededPeriodOf = (id: string) =>
+  `SELECT (payload->>'period') || '|' || (payload->>'periodEnd')
      FROM domain_events WHERE name = 'recurring_payment_succeeded' AND "aggregateId" = '${id}'`;
 
 const p6PaidAheadCard: EffectScenario = {
-  name: 'P6: a card sub that paid its pay-now link for three cycles is not charged at the due date; it stacked P3M',
+  name: 'P6: a card sub that paid its single-cycle pay-now link ahead is not charged at the due date; it stacked P1M',
   run: ({ config, query }) =>
     withWorker(config, async (run) => {
       const cfg = withKnobs(config);
@@ -532,13 +561,13 @@ const p6PaidAheadCard: EffectScenario = {
       const sub = await run(paidAhead(cfg, { who: 'sp:p6', due }));
       await run(tick(cfg, rec, { at: due.getTime() + MINUTE }));
       assert.equal(rec.charges.length, 0, 'charge was never called');
-      const end = addPeriod(due, 'P3M');
+      const end = addPeriod(due, P1M);
       await expectRows(query, [
         ...stackedTo(sub.id, end),
         [
-          succeededOf(sub.id),
-          `P3M|3|${end.toISOString()}`,
-          'one renewal success for three cycles',
+          succeededPeriodOf(sub.id),
+          `${P1M}|${end.toISOString()}`,
+          'one renewal success for one cycle',
         ],
       ]);
     }),
@@ -575,7 +604,9 @@ const p8DuplicateCallback: EffectScenario = {
     withWorker(config, async (run) => {
       const cfg = withKnobs(config);
       const due = inTwoDays();
-      const sub = await run(paidAhead(cfg, { who: 'sp:p8', due }, 2));
+      const sub = await run(
+        paidAhead(cfg, { who: 'sp:p8', due, crypto: true }, 2),
+      );
       await expectRows(query, [
         ...stackedTo(sub.id, addPeriod(due, 'P3M')),
         [countEvents('recurring_payment_succeeded', sub.id), '1', 'one'],
@@ -724,7 +755,7 @@ const p11SettledBeforeDue: EffectScenario = {
 };
 
 const p12SettledWhileDeferred: EffectScenario = {
-  name: 'P12: a three-cycle callback settling two hours into the deferral overwrites the deferred date; the next-day tick does nothing',
+  name: 'P12: a card callback settling two hours into the deferral overwrites the deferred date; the next-day tick does nothing',
   run: ({ config, query }) =>
     withWorker(config, async (run) => {
       const cfg = withKnobs(config);
@@ -734,12 +765,16 @@ const p12SettledWhileDeferred: EffectScenario = {
         deferredAt(cfg, rec, 'sp:p12', t),
       );
       await run(
-        settle(callback(`${sessionId}_c3`, new Date(due.getTime() + 2 * HOUR))),
+        settle(
+          callback(sessionId, new Date(due.getTime() + 2 * HOUR), {
+            amount: BASE_AMOUNT,
+          }),
+        ),
       );
       await run(tick(cfg, rec, { at: due.getTime() + DAY_MS + MINUTE }));
       assert.equal(rec.charges.length, 0, 'never charged');
       await expectRows(query, [
-        ...stackedTo(sub.id, addPeriod(due, 'P3M')),
+        ...stackedTo(sub.id, addPeriod(due, P1M)),
         [countEvents('payment_manual_required', sub.id), '0', 'no prompt'],
         [countEvents('charge_deferred', sub.id), '1', 'no second deferral'],
       ]);
@@ -774,7 +809,7 @@ const p13SettledDuringUpstreamCheck: EffectScenario = {
         Effect.gen(function* () {
           const claimed = yield* claimedBefore(cfg, 'sp:p13', t);
           const upstreamCancelled = yield* settlingUpstreamCheck(
-            callback(`${claimed.sessionId}_c3`, new Date(t)),
+            callback(claimed.sessionId, new Date(t), { amount: BASE_AMOUNT }),
           );
           yield* tick(cfg, rec, { at: t, overrides: { upstreamCancelled } });
           return claimed;
@@ -782,7 +817,7 @@ const p13SettledDuringUpstreamCheck: EffectScenario = {
       );
       assert.equal(rec.charges.length, 0, 'no charge');
       await expectRows(query, [
-        ...stackedTo(sub.id, addPeriod(due, 'P3M')),
+        ...stackedTo(sub.id, addPeriod(due, P1M)),
         [countEvents('charge_deferred', sub.id), '0', 'no deferral'],
       ]);
     }),
@@ -845,6 +880,7 @@ const p14NoticeQueryExcludesDeferred: EffectScenario = {
 export const payNowMinterScenarios: readonly EffectScenario[] = [
   p1ThreeTicksOneSession,
   p2SingleCycle,
+  p2CardSingleCycle,
   p3CryptoWithoutWhitePay,
   p4ForeignHolder,
   p5MovedDueDate,

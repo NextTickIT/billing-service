@@ -81,6 +81,7 @@ import {
   manualRenewalSession,
   offeredCycles,
   prolongSession,
+  renewalCycles,
 } from '@/modules/checkout/domain.js';
 import { EXTERNAL_USER_ID_CHANGE } from '@/modules/identity/contracts.js';
 import { externalUserIdChangedNotify } from '@/modules/identity/domain.js';
@@ -272,7 +273,10 @@ export const payNowMinter =
       }
       const idempotencyKey = `paynow:${sub.id}:${sub.nextPaymentDate.getTime().toString()}`;
       const id = `chk_${randomUUID()}`;
-      const cycles = config.scheduler.manualRenewalCycleOptions;
+      const cycles = renewalCycles(
+        sub.method,
+        config.scheduler.manualRenewalCycleOptions,
+      );
       const inserted = yield* repo.insert({
         ...prolongSession(sub, id, sub.nextPaymentDate, idempotencyKey),
         options: cycleOptions(cycles),

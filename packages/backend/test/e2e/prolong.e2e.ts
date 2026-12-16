@@ -10,6 +10,7 @@ import { SqlClient } from '@effect/sql';
 import {
   CheckoutSessionKind,
   CheckoutSessionStatus,
+  Currency,
   type NewCheckoutSession,
   type Payment,
   PaymentMethod,
@@ -1005,11 +1006,14 @@ export const eventsOf = (http: Http, contact: string) =>
   );
 
 // ---------------------------------------------------------------------------------
-// B10 — the on-demand /prolong link offers the configured cycles.
+// B10 — the on-demand /prolong link offers the configured cycles to a crypto sub; a
+// card sub's link is one cycle (OPERATOR decision 2026-12-16).
 // ---------------------------------------------------------------------------------
 
 const B10 = 'sp:b10';
+const B10_CARD = 'sp:b10-card';
 const B10_END = new Date('2026-12-01T00:00:00Z');
+const BEFORE_B10_END = new Date('2026-11-30T12:00:00Z');
 
 /** Three cycles of the sub's P4W stacked once on Dec 1, one recurring success. */
 const assertStackedThreeOnce = async (http: Http, sub: Payment) => {
@@ -1031,15 +1035,23 @@ const claimedAtMs = (http: Http, id: string) =>
     `SELECT coalesce(round(extract(epoch FROM "claimedAt") * 1000)::bigint::text, 'null') FROM checkout_sessions WHERE id = '${id}'`,
   );
 
-/** `/pay` option 1 on an unclaimed link: `_c3` at 3x, and claimedAt stamped by this
- * request, before any callback. */
+/** `/pay` option 1 in crypto on an unclaimed link: a WhitePay order for `_c3`, and
+ * claimedAt stamped by this request, before any callback. */
 const payC3Claimed = async (http: Http, id: string) => {
   assert.equal(await claimedAtMs(http, id), 'null', 'never claimed: NULL');
   const before = Date.now();
-  const paid = await pay(http, id, PaymentMethod.Card, 1);
+  const paid = await pay(http, id, PaymentMethod.Crypto, 1);
   const after = Date.now();
-  const order = cardOrderOf(paid, 'c3');
-  assert.deepEqual(order, { ref: `${id}_c3`, amount: 900 }, '_c3 at 3x');
+  assert.deepEqual(
+    paid,
+    {
+      status: 200,
+      body: { kind: 'redirect', url: `${WHITEPAY_PAY_URL}/${id}_c3` },
+    },
+    '_c3: a WhitePay order',
+  );
+  // Paid before the paid-through end, so the three periods stack on it.
+  const order = { ref: `${id}_c3`, amount: 900, at: BEFORE_B10_END };
   // Stamped by this /pay, before any callback: inside the request interval (±1 ms for
   // the timestamptz round trip).
   const claimedAt = Number(await claimedAtMs(http, id));
@@ -1065,24 +1077,49 @@ const b10Cycles = async (http: Http, sub: Payment) => {
     [90000, 3],
     [180000, 6],
   ]);
-  const crypto = await pay(http, id, PaymentMethod.Crypto, 1);
-  assertMethodLocked(crypto, PaymentMethod.Card, 'Crypto on a card prolong');
+  const card = await pay(http, id, PaymentMethod.Card, 0);
+  assertMethodLocked(card, PaymentMethod.Crypto, 'Card on a crypto prolong');
   assert.equal(await statusOf(http, id), CREATED, 'nothing claimed');
   const order = await payC3Claimed(http, id);
-  await w4pCallback(http, 'Approved', order);
+  await whitePayCallback(http, 'COMPLETE', order);
   // A redelivered callback (same order, same status) must not stack again.
-  await w4pCallback(http, 'Approved', order);
+  await whitePayCallback(http, 'COMPLETE', order);
   await assertStackedThreeOnce(http, sub);
 };
 
+/** A card sub's on-demand link: the single cycle, whatever the knob, and no `_c3`. */
+const b10CardSingle = async (http: Http) => {
+  const id = await sessionIdOf(
+    await callProlong(http, B10_CARD, 'k-b10-card'),
+    'card prolong',
+  );
+  const read = await publicRead(http, id);
+  assert.equal(read['methodLocked'], true);
+  assert.deepEqual(cyclesOffered(read), [[30000, null]], 'one plain option');
+  // A link with no stored options charges its single cycle whatever index is sent.
+  const order = cardOrderOf(await pay(http, id, PaymentMethod.Card, 1), 'one');
+  assert.deepEqual(order, { ref: id, amount: 300 }, 'one cycle at 1x, no _c3');
+};
+
 const b10ProlongCycles: Scenario = {
-  name: 'prolong (B10): with MANUAL_RENEWAL_CYCLE_OPTIONS=1,3,6 the on-demand link offers 1/3/6; option 1 pays _c3 at 3x and stacks 3 periods once; method lock and key replay unchanged',
+  name: "prolong (B10): with MANUAL_RENEWAL_CYCLE_OPTIONS=1,3,6 a crypto sub's on-demand link offers 1/3/6; option 1 pays _c3 at 3x and stacks 3 periods once; a card sub's link offers one cycle; method lock and key replay unchanged",
   run: async ({ baseUrl, query }) => {
     const http = await httpContext(baseUrl, query, 'b10-svc');
-    const subOf = await seedSubs([{ externalUserId: B10, end: B10_END }]);
+    const subOf = await seedSubs([
+      {
+        externalUserId: B10,
+        end: B10_END,
+        method: PaymentMethod.Crypto,
+        token: null,
+        currency: Currency.USD,
+      },
+      { externalUserId: B10_CARD, end: B10_END },
+    ]);
     await withWhitePayApp(
       async (url) => {
-        await b10Cycles(await onApp(http, url), subOf(B10));
+        const on = await onApp(http, url);
+        await b10Cycles(on, subOf(B10));
+        await b10CardSingle(on);
       },
       { MANUAL_RENEWAL_CYCLE_OPTIONS: '1,3,6' },
     );

@@ -228,6 +228,29 @@ watch(
   },
 );
 
+// A card pays one cycle at a time (OPERATOR decision 2026-12-16): several cycles are on
+// offer only while crypto is picked. Entries keep the session's index, so `/pay` sends
+// the same option index the backend knows.
+const shownOptions = computed(() =>
+  options.value
+    .map((option, index) => ({ option, index }))
+    .filter(
+      ({ option }) =>
+        option.cycles === null ||
+        option.cycles === 1 ||
+        selectedMethod.value === PaymentMethod.Crypto,
+    ),
+);
+
+// Switching to card hides a several-cycle pick: fall back to the link's default.
+watch(shownOptions, (shown) => {
+  if (
+    store.session &&
+    !shown.some(({ index }) => index === selectedOption.value)
+  )
+    selectedOption.value = store.session.defaultOption;
+});
+
 const selected = computed<CheckoutOptionPublic | null>(
   () =>
     options.value[selectedOption.value ?? store.session?.defaultOption ?? 0] ??
@@ -282,7 +305,7 @@ const showCycleNote = computed(
   () =>
     store.session?.recurring === true &&
     (renewalPerCycle.value ||
-      (options.value.length > 1 && labelledInCycles.value)),
+      (shownOptions.value.length > 1 && labelledInCycles.value)),
 );
 
 async function onPay(): Promise<void> {
@@ -383,7 +406,7 @@ const legalLinks = [
             }}
           </p>
           <div
-            v-if="options.length > 1"
+            v-if="shownOptions.length > 1"
             class="checkout__options"
             role="radiogroup"
             :aria-label="
@@ -393,7 +416,7 @@ const legalLinks = [
             "
           >
             <label
-              v-for="(o, i) in options"
+              v-for="{ option: o, index: i } in shownOptions"
               :key="i"
               class="checkout__option"
               :class="{ 'checkout__option--on': selectedOption === i }"
@@ -436,7 +459,7 @@ const legalLinks = [
             </span>
           </div>
           <div
-            v-if="store.session.recurring && options.length <= 1"
+            v-if="store.session.recurring && shownOptions.length <= 1"
             class="checkout__row"
           >
             <span class="checkout__label">{{ t('checkout.periodLabel') }}</span>

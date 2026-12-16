@@ -186,6 +186,24 @@ export const cycleOptions = (
 ): readonly CheckoutCycleOption[] | null =>
   cycles.length > 1 ? cycles.map((n) => ({ cycles: n })) : null;
 
+/**
+ * The cycle counts a renewal link for a sub paying by `method` offers: the configured
+ * ones for crypto, a single cycle for card (OPERATOR decision 2026-12-16 — a card renews
+ * one cycle at a time).
+ */
+export const renewalCycles = (
+  method: PaymentMethod,
+  configured: readonly number[],
+): readonly number[] => (method === PaymentMethod.Crypto ? configured : [1]);
+
+/** Whether `method` may pay a choice of `cycles` (null: the session sells no cycles).
+ * Several cycles at once are crypto-only, whatever the session was minted with. */
+export const cyclesPayableBy = (
+  method: PaymentMethod,
+  cycles: number | null,
+): boolean =>
+  cycles === null || cycles === 1 || method === PaymentMethod.Crypto;
+
 /** The cycle counts a session's page offers: `[1]` when it sells no cycles. */
 export const offeredCycles = (session: CheckoutSession): readonly number[] => {
   const cycles = (session.options ?? []).filter(isCycleOption);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
-import { type Payment, PaymentMethod } from '@billing-service/shared';
+import { Currency, type Payment, PaymentMethod } from '@billing-service/shared';
 
 import {
   cycleOptions,
@@ -22,10 +22,15 @@ import {
   httpContext,
   insertSessions,
   type Json,
+  onApp,
+  pay,
   publicRead,
   scalar,
   seedSubs,
   sessionIdOf,
+  whitePayCallback,
+  WHITEPAY_PAY_URL,
+  withWhitePayApp,
 } from './prolong.e2e.js';
 
 /**
@@ -173,9 +178,21 @@ const manualCycles = async (http: Http, sub: Payment) => {
       [180000, 6],
     ],
   );
-  const order = await payCard(http, id, 1);
-  assert.deepEqual(order, { orderReference: `${id}_c3`, amount: 900 });
-  await approve(http, order);
+  // Several cycles are a crypto offer (OPERATOR decision 2026-12-16): card is refused.
+  const byCard = await pay(http, id, PaymentMethod.Card, 1);
+  assert.equal(byCard.status, 409, 'three cycles by card → 409');
+  assert.equal(byCard.body['code'], 'option_unavailable');
+  const byCrypto = await pay(http, id, PaymentMethod.Crypto, 1);
+  assert.deepEqual(byCrypto, {
+    status: 200,
+    body: { kind: 'redirect', url: `${WHITEPAY_PAY_URL}/${id}_c3` },
+  });
+  // Paid before the paid-through end, so the three periods stack on it.
+  await whitePayCallback(http, 'COMPLETE', {
+    ref: `${id}_c3`,
+    amount: 900,
+    at: new Date('2026-11-30T12:00:00Z'),
+  });
   assert.equal(
     await scalar(
       http,
@@ -189,7 +206,7 @@ const manualCycles = async (http: Http, sub: Payment) => {
 };
 
 const manualCyclesScenario: Scenario = {
-  name: 'options: a 3-cycle manual renewal charges 3x, stacks 3 periods, keeps the base terms',
+  name: 'options: a 3-cycle manual renewal is refused by card, charges 3x in crypto, stacks 3 periods, keeps the base terms',
   run: async ({ baseUrl, query }) => {
     const http = await httpContext(baseUrl, query, 'cycles-svc');
     const subOf = await seedSubs([
@@ -198,9 +215,12 @@ const manualCyclesScenario: Scenario = {
         end: END,
         method: PaymentMethod.Crypto,
         token: null,
+        currency: Currency.USD,
       },
     ]);
-    await manualCycles(http, subOf(MANUAL));
+    await withWhitePayApp(async (url) => {
+      await manualCycles(await onApp(http, url), subOf(MANUAL));
+    });
   },
 };
 

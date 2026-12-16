@@ -7,7 +7,7 @@ import {
   PaymentMethod,
 } from '@billing-service/shared';
 import { createPinia } from 'pinia';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSSRApp } from 'vue';
 import { createI18n } from 'vue-i18n';
 import { createMemoryHistory, createRouter } from 'vue-router';
@@ -84,6 +84,7 @@ const zeroPromo: CheckoutSessionPublic = {
 
 const cycles: CheckoutSessionPublic = {
   ...single,
+  method: PaymentMethod.Crypto,
   options: [1, 3, 6].map((n) => ({
     amount: 5000 * n,
     period: `P${String(4 * n)}W`,
@@ -155,12 +156,6 @@ describe('CheckoutPage', () => {
     expect(html).not.toContain('P0D');
   });
 
-  it('manual-renewal cycles are starred, with the cycle footnote', async () => {
-    const html = await render(cycles);
-    expect(html).toContain('6 циклів*');
-    expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
-  });
-
   it('a renewal of one cycle reads "per cycle", priced with the symbol', async () => {
     const html = await render({
       ...callerOptions,
@@ -179,8 +174,26 @@ describe('CheckoutPage', () => {
       amountRow(await render({ ...callerOptions, defaultOption: 1 })),
     ).toBe('$130');
   });
+});
 
-  it('cycle options use the language’s plural forms', async () => {
+// Several cycles are a crypto offer (OPERATOR decision 2026-12-16): the page shows them
+// while crypto is picked and only the single cycle while card is.
+describe('manual-renewal cycles', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_WHITEPAY_ENABLED', 'true');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('with crypto picked they are starred, with the cycle footnote', async () => {
+    const html = await render(cycles);
+    expect(html).toContain('6 циклів*');
+    expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
+  });
+
+  it('with crypto picked they use the language’s plural forms', async () => {
     const uk = await render(cycles);
     expect(uk).toContain('1 цикл');
     expect(uk).toContain('3 цикли');
@@ -191,6 +204,24 @@ describe('CheckoutPage', () => {
     const en = await render(cycles, 'en');
     expect(en).toContain('1 cycle');
     expect(en).toContain('6 cycles');
+  });
+
+  it('with card picked only the single cycle is offered, as a plain page', async () => {
+    const html = await render(cycles, 'uk', null, PaymentMethod.Card);
+    expect(html).not.toContain('checkout__options');
+    expect(html).not.toContain('3 цикли');
+    expect(html).not.toContain('6 циклів');
+    expect(amountRow(html)).toBe('$50');
+  });
+
+  it('a card-locked link minted with three cycles shows only the single one', async () => {
+    const html = await render({
+      ...cycles,
+      method: PaymentMethod.Card,
+      methodLocked: true,
+    });
+    expect(html).not.toContain('6 циклів');
+    expect(amountRow(html)).toBe('$50');
   });
 });
 
