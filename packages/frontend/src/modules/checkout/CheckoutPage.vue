@@ -290,7 +290,7 @@ function optionLabel(option: CheckoutOptionPublic): string {
 }
 
 const labelledInCycles = computed(() =>
-  options.value.some((o) => cyclesOf(o) !== null),
+  shownOptions.value.some(({ option }) => cyclesOf(option) !== null),
 );
 
 const cyclePeriod = computed(() =>

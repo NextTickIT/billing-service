@@ -30,6 +30,7 @@ import {
   sessionIdOf,
   whitePayCallback,
   WHITEPAY_PAY_URL,
+  whitePayOrderFor,
   withWhitePayApp,
 } from './prolong.e2e.js';
 
@@ -189,6 +190,11 @@ const manualCycles = async (http: Http, sub: Payment) => {
     status: 200,
     body: { kind: 'redirect', url: `${WHITEPAY_PAY_URL}/${id}_c3` },
   });
+  assert.deepEqual(
+    whitePayOrderFor(`${id}_c3`),
+    { amount: 900, currency: 'USD' },
+    'WhitePay is asked for 3x',
+  );
   // Paid before the paid-through end, so the three periods stack on it.
   await whitePayCallback(http, 'COMPLETE', {
     ref: `${id}_c3`,

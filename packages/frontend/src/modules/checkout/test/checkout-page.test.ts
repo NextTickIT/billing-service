@@ -206,6 +206,16 @@ describe('several cycles', () => {
     expect(html).toContain('+7 днів');
     expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
   });
+});
+
+describe('several cycles with card picked', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_WHITEPAY_ENABLED', 'true');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   it('with card picked a caller option of several cycles is hidden, others stay', async () => {
     const html = await render(callerOptions, 'uk', null, PaymentMethod.Card);
@@ -215,6 +225,42 @@ describe('several cycles', () => {
     expect(html).toContain('1 місяць');
   });
 
+  it('with card picked a hidden P12W leaves no cycle footnote behind', async () => {
+    const html = await render(
+      {
+        ...callerOptions,
+        options: [
+          {
+            amount: 9000,
+            period: 'P1M',
+            promo: null,
+            renewal: null,
+            cycles: null,
+          },
+          {
+            amount: 17000,
+            period: 'P2M',
+            promo: null,
+            renewal: null,
+            cycles: null,
+          },
+          {
+            amount: 13000,
+            period: 'P12W',
+            promo: null,
+            renewal: null,
+            cycles: null,
+          },
+        ],
+      },
+      'uk',
+      null,
+      PaymentMethod.Card,
+    );
+    expect(html.match(/type="radio"/g)).toHaveLength(2);
+    expect(html).not.toMatch(/1 цикл = 4 тижні/);
+  });
+
   it('with card picked only the single cycle is offered, as a plain page', async () => {
     const html = await render(cycles, 'uk', null, PaymentMethod.Card);
     expect(html).not.toContain('checkout__options');
@@ -222,8 +268,10 @@ describe('several cycles', () => {
     expect(html).not.toContain('6 циклів');
     expect(amountRow(html)).toBe('$50');
   });
+});
 
-  it('a card-locked link minted with three cycles shows only the single one', async () => {
+describe('a card-locked renewal link', () => {
+  it('minted with three cycles before the rule shows only the single one', async () => {
     const html = await render({
       ...cycles,
       method: PaymentMethod.Card,

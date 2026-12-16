@@ -28,6 +28,7 @@ import {
   type PayResult,
   whitePayCallback,
   WHITEPAY_PAY_URL,
+  whitePayOrderFor,
   withWhitePayApp,
 } from './prolong.e2e.js';
 
@@ -68,6 +69,9 @@ const CRYPTO = {
   token: null,
   currency: Currency.USD,
 } as const;
+
+/** Three cycles of the seeded $300 P4W sub, as WhitePay is asked for them. */
+const THREE_X = { amount: 900, currency: 'USD' };
 
 /** The WhitePay order a 200 crypto `/pay` redirects to: its reference. */
 const cryptoRefOf = (res: PayResult, what: string): string => {
@@ -136,6 +140,7 @@ const n2Cycles = async (http: Http, sub: Payment) => {
     'c3',
   );
   assert.equal(ref, `${ID.n2}_c3`, '_c3 for option 1');
+  assert.deepEqual(whitePayOrderFor(ref), THREE_X, 'WhitePay is asked for 3x');
 };
 
 // A card link minted with 1/3/6 before the rule still offers them in its stored options:
@@ -183,6 +188,7 @@ const n3LapsedKeepsCycles = async (http: Http, sub: Payment) => {
   const replacement = ref.replace(/_c3$/, '');
   assert.notEqual(replacement, ID.n3, 're-minted under a fresh id');
   assert.equal(ref, `${replacement}_c3`, 'the pick is still 3 cycles');
+  assert.deepEqual(whitePayOrderFor(ref), THREE_X, 'at 3x the sub amount');
   assert.equal(
     await scalar(
       http,
@@ -224,18 +230,13 @@ const n3Scenario: Scenario = {
 
 const N4 = 'sp:n4';
 
-const n4DeclineThenPay = async (http: Http, sub: Payment) => {
-  await insertSessions([payNowSession(sub, ID.n4, FAR, [1, 3, 6])]);
-  const before = await rowOf(http, sub.id);
-  const ref = cryptoRefOf(
-    await pay(http, ID.n4, PaymentMethod.Crypto, 1),
-    'c3',
-  );
-  assert.equal(ref, `${ID.n4}_c3`);
-  const order = { ref, amount: 900, at: BEFORE_END };
-  await whitePayCallback(http, 'DECLINED', order);
-  assert.equal(await rowOf(http, sub.id), before, 'payments byte-identical');
-  assert.equal(await eventsOf(http, N4), `recurring_payment_failed:${sub.id}`);
+/** N4's second press after the decline: the same `_c3` order, settled exactly once. */
+const n4PayAgain = async (
+  http: Http,
+  sub: Payment,
+  order: { readonly ref: string; readonly amount: number; readonly at: Date },
+) => {
+  const ref = order.ref;
   // Limit of this proof: after the decline the session is still Pending, and this second
   // `/pay` releases and re-claims it with the SAME chk_<id>_c3 reference. The e2e
   // WhitePay double accepts a repeat of a declined reference; whether WhitePay does is
@@ -245,6 +246,7 @@ const n4DeclineThenPay = async (http: Http, sub: Payment) => {
     'again',
   );
   assert.equal(again, ref, 'the same order is handed out again');
+  assert.deepEqual(whitePayOrderFor(again), THREE_X, 'again at 3x');
   await whitePayCallback(http, 'COMPLETE', order);
   await whitePayCallback(http, 'COMPLETE', order);
   assert.equal(await endDateOf(http, sub.id), '2027-02-23', '3 x P4W, once');
@@ -253,6 +255,22 @@ const n4DeclineThenPay = async (http: Http, sub: Payment) => {
     `recurring_payment_failed:${sub.id},recurring_payment_succeeded:${sub.id}`,
     'one failure, then exactly one success',
   );
+};
+
+const n4DeclineThenPay = async (http: Http, sub: Payment) => {
+  await insertSessions([payNowSession(sub, ID.n4, FAR, [1, 3, 6])]);
+  const before = await rowOf(http, sub.id);
+  const ref = cryptoRefOf(
+    await pay(http, ID.n4, PaymentMethod.Crypto, 1),
+    'c3',
+  );
+  assert.equal(ref, `${ID.n4}_c3`);
+  assert.deepEqual(whitePayOrderFor(ref), THREE_X, 'WhitePay is asked for 3x');
+  const order = { ref, amount: 900, at: BEFORE_END };
+  await whitePayCallback(http, 'DECLINED', order);
+  assert.equal(await rowOf(http, sub.id), before, 'payments byte-identical');
+  assert.equal(await eventsOf(http, N4), `recurring_payment_failed:${sub.id}`);
+  await n4PayAgain(http, sub, order);
 };
 
 const n4Scenario: Scenario = {

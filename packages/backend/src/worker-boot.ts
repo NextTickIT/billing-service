@@ -300,9 +300,11 @@ export const payNowMinter =
         );
         return NO_PAY_NOW;
       }
+      // A card link minted before the card rule (2026-12-16) may still store 1/3/6:
+      // advertise only what this sub's method may pay.
       return {
         checkoutUrl: checkoutPath(config.checkoutBaseUrl, existing.value.id),
-        cycleOptions: offeredCycles(existing.value),
+        cycleOptions: renewalCycles(sub.method, offeredCycles(existing.value)),
       };
     });
 

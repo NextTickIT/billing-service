@@ -290,15 +290,34 @@ export const plainSession = (
 // ---------------------------------------------------------------------------------
 
 /** Answers create-order with a hosted URL that echoes the session id. */
+/** What our backend asked WhitePay to charge (the create-order body, major units). */
+interface WhitePayOrderRequest {
+  readonly external_order_id: string;
+  readonly amount: number;
+  readonly currency: string;
+}
+
+/** Every create-order request the stub received, in order (one e2e process). */
+const whitePayRequests: WhitePayOrderRequest[] = [];
+
+/** The amount and currency of the last WhitePay order requested for `ref`. */
+export const whitePayOrderFor = (ref: string) => {
+  const found = [...whitePayRequests]
+    .reverse()
+    .find((o) => o.external_order_id === ref);
+  assert.ok(found, `a WhitePay order was requested for ${ref}`);
+  return { amount: found.amount, currency: found.currency };
+};
+
 const stubWhitePay = (req: IncomingMessage, res: ServerResponse): void => {
   let raw = '';
   req.on('data', (chunk: Buffer) => {
     raw += chunk.toString();
   });
   req.on('end', () => {
-    const { external_order_id: orderId } = JSON.parse(raw) as {
-      external_order_id: string;
-    };
+    const order = JSON.parse(raw) as WhitePayOrderRequest;
+    whitePayRequests.push(order);
+    const orderId = order.external_order_id;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -1049,6 +1068,11 @@ const payC3Claimed = async (http: Http, id: string) => {
       body: { kind: 'redirect', url: `${WHITEPAY_PAY_URL}/${id}_c3` },
     },
     '_c3: a WhitePay order',
+  );
+  assert.deepEqual(
+    whitePayOrderFor(`${id}_c3`),
+    { amount: 900, currency: 'USD' },
+    'WhitePay is asked for 3x',
   );
   // Paid before the paid-through end, so the three periods stack on it.
   const order = { ref: `${id}_c3`, amount: 900, at: BEFORE_B10_END };
