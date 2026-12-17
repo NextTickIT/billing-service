@@ -64,14 +64,17 @@ import {
   changeablePayment,
   checkoutPath,
   cycleOptions,
+  cyclesPayableBy,
   defaultOptionIndex,
   isPageFlip,
   isSwitchShaped,
   type MethodChangePlan,
   type PickedOption,
+  pickCycles,
   pickOption,
   planMethodChange,
   prolongSession,
+  renewalCycles,
   publicOptions,
   redirectHostAllowed,
   samePick,
@@ -652,9 +655,12 @@ const eligiblePick = (
   session: CheckoutSession,
   option: number | undefined,
   live: Option.Option<Payment>,
+  method: PaymentMethod,
 ) =>
   Effect.tap(pickedOn(session, option), (picked) =>
-    assertNotIntroOnLiveSub({ ...session, ...picked.chosen.terms }, live),
+    cyclesPayableBy(method, pickCycles(picked))
+      ? assertNotIntroOnLiveSub({ ...session, ...picked.chosen.terms }, live)
+      : Effect.fail(new OptionUnavailable({ option: picked.index })),
   );
 
 /**
@@ -702,7 +708,7 @@ export const claimPayableSession = (
     // have gone live, or the session been swapped, since `resolvePayableSessionId` read.
     const live = liveOf(yield* findActiveRecurring(found.value.externalUserId));
     yield* assertMethodAllowed(found.value, method);
-    yield* eligiblePick(found.value, option, live);
+    yield* eligiblePick(found.value, option, live, method);
     const claimed = yield* repo.claimForPayment(
       id,
       method,
@@ -1025,7 +1031,7 @@ export const resolvePayableSessionId = (
     }
     const session = found.value;
     const live = liveOf(yield* findActiveRecurring(session.externalUserId));
-    const picked = yield* eligiblePick(session, option, live);
+    const picked = yield* eligiblePick(session, option, live, method);
     const effective = yield* effectivePayable(
       session,
       live,
@@ -1520,9 +1526,12 @@ const prolong = (input: ProlongRequest, request: FastifyRequest) =>
           expiresAt,
           idempotencyKeyOf(request),
         ),
-        // Cycles come from MANUAL_RENEWAL_CYCLE_OPTIONS (OPERATOR decision 2026-10-29), same knob as the manual prompt and the pay-now link.
+        // Cycles come from MANUAL_RENEWAL_CYCLE_OPTIONS (OPERATOR decision 2026-10-29), same knob as the manual prompt and the pay-now link; a card sub gets one cycle (2026-12-16).
         options: cycleOptions(
-          request.server.appConfig.scheduler.manualRenewalCycleOptions,
+          renewalCycles(
+            sub.method,
+            request.server.appConfig.scheduler.manualRenewalCycleOptions,
+          ),
         ),
       },
       request.server.appConfig.checkoutBaseUrl,

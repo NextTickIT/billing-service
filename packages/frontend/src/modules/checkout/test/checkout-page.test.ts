@@ -7,7 +7,7 @@ import {
   PaymentMethod,
 } from '@billing-service/shared';
 import { createPinia } from 'pinia';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSSRApp } from 'vue';
 import { createI18n } from 'vue-i18n';
 import { createMemoryHistory, createRouter } from 'vue-router';
@@ -84,6 +84,7 @@ const zeroPromo: CheckoutSessionPublic = {
 
 const cycles: CheckoutSessionPublic = {
   ...single,
+  method: PaymentMethod.Crypto,
   options: [1, 3, 6].map((n) => ({
     amount: 5000 * n,
     period: `P${String(4 * n)}W`,
@@ -136,29 +137,11 @@ describe('CheckoutPage', () => {
     expect(amountRow(html)).toBe('$50');
   });
 
-  it('caller options: multiples of 4 weeks in starred cycles, others by period', async () => {
-    const html = await render(callerOptions);
-    expect(html.match(/type="radio"/g)).toHaveLength(3);
-    expect(html).toContain('1 цикл*');
-    expect(html).toContain('3 цикли*');
-    // P1M is not a multiple of P4W: shown as its own period, unstarred.
-    expect(html).toContain('1 місяць');
-    expect(html).not.toContain('1 місяць*');
-    expect(html).toContain('+7 днів');
-    expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
-  });
-
   it('a P0D promo adds no days, so its option shows no bonus badge', async () => {
     const html = await render(zeroPromo);
     expect(html.match(/type="radio"/g)).toHaveLength(2);
     expect(html).not.toContain('checkout__badge');
     expect(html).not.toContain('P0D');
-  });
-
-  it('manual-renewal cycles are starred, with the cycle footnote', async () => {
-    const html = await render(cycles);
-    expect(html).toContain('6 циклів*');
-    expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
   });
 
   it('a renewal of one cycle reads "per cycle", priced with the symbol', async () => {
@@ -179,8 +162,27 @@ describe('CheckoutPage', () => {
       amountRow(await render({ ...callerOptions, defaultOption: 1 })),
     ).toBe('$130');
   });
+});
 
-  it('cycle options use the language’s plural forms', async () => {
+// Several cycles are a crypto offer (OPERATOR decision 2026-12-16): the page shows them
+// (a renewal's cycles, a caller's P12W / P24W) while crypto is picked and only single
+// cycles while card is.
+describe('several cycles', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_WHITEPAY_ENABLED', 'true');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('with crypto picked they are starred, with the cycle footnote', async () => {
+    const html = await render(cycles);
+    expect(html).toContain('6 циклів*');
+    expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
+  });
+
+  it('with crypto picked they use the language’s plural forms', async () => {
     const uk = await render(cycles);
     expect(uk).toContain('1 цикл');
     expect(uk).toContain('3 цикли');
@@ -191,6 +193,92 @@ describe('CheckoutPage', () => {
     const en = await render(cycles, 'en');
     expect(en).toContain('1 cycle');
     expect(en).toContain('6 cycles');
+  });
+
+  it('caller options: multiples of 4 weeks in starred cycles, others by period', async () => {
+    const html = await render(callerOptions, 'uk', null, PaymentMethod.Crypto);
+    expect(html.match(/type="radio"/g)).toHaveLength(3);
+    expect(html).toContain('1 цикл*');
+    expect(html).toContain('3 цикли*');
+    // P1M is not a multiple of P4W: shown as its own period, unstarred.
+    expect(html).toContain('1 місяць');
+    expect(html).not.toContain('1 місяць*');
+    expect(html).toContain('+7 днів');
+    expect(html).toMatch(/\*\s*1 цикл = 4 тижні/);
+  });
+});
+
+describe('several cycles with card picked', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_WHITEPAY_ENABLED', 'true');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('with card picked a caller option of several cycles is hidden, others stay', async () => {
+    const html = await render(callerOptions, 'uk', null, PaymentMethod.Card);
+    expect(html.match(/type="radio"/g)).toHaveLength(2);
+    expect(html).toContain('1 цикл*');
+    expect(html).not.toContain('3 цикли*');
+    expect(html).toContain('1 місяць');
+  });
+
+  it('with card picked a hidden P12W leaves no cycle footnote behind', async () => {
+    const html = await render(
+      {
+        ...callerOptions,
+        options: [
+          {
+            amount: 9000,
+            period: 'P1M',
+            promo: null,
+            renewal: null,
+            cycles: null,
+          },
+          {
+            amount: 17000,
+            period: 'P2M',
+            promo: null,
+            renewal: null,
+            cycles: null,
+          },
+          {
+            amount: 13000,
+            period: 'P12W',
+            promo: null,
+            renewal: null,
+            cycles: null,
+          },
+        ],
+      },
+      'uk',
+      null,
+      PaymentMethod.Card,
+    );
+    expect(html.match(/type="radio"/g)).toHaveLength(2);
+    expect(html).not.toMatch(/1 цикл = 4 тижні/);
+  });
+
+  it('with card picked only the single cycle is offered, as a plain page', async () => {
+    const html = await render(cycles, 'uk', null, PaymentMethod.Card);
+    expect(html).not.toContain('checkout__options');
+    expect(html).not.toContain('3 цикли');
+    expect(html).not.toContain('6 циклів');
+    expect(amountRow(html)).toBe('$50');
+  });
+});
+
+describe('a card-locked renewal link', () => {
+  it('minted with three cycles before the rule shows only the single one', async () => {
+    const html = await render({
+      ...cycles,
+      method: PaymentMethod.Card,
+      methodLocked: true,
+    });
+    expect(html).not.toContain('6 циклів');
+    expect(amountRow(html)).toBe('$50');
   });
 });
 

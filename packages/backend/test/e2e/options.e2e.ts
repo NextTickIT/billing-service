@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
-import { type Payment, PaymentMethod } from '@billing-service/shared';
+import { Currency, type Payment, PaymentMethod } from '@billing-service/shared';
 
 import {
   cycleOptions,
@@ -22,10 +22,16 @@ import {
   httpContext,
   insertSessions,
   type Json,
+  onApp,
+  pay,
   publicRead,
   scalar,
   seedSubs,
   sessionIdOf,
+  whitePayCallback,
+  WHITEPAY_PAY_URL,
+  whitePayOrderFor,
+  withWhitePayApp,
 } from './prolong.e2e.js';
 
 /**
@@ -93,23 +99,25 @@ const succeededPayload = (http: Http, contact: string) =>
 
 const CALLER = 'sp:options-caller';
 
-/** Create a session offering 4 weeks (the default) or 12 weeks; check its public read. */
+/** Create a session offering 4 weeks (the default) or 6 weeks; check its public read.
+ * The second option is one a card may pay (not whole 4-week cycles): P12W and longer are crypto-only
+ * (OPERATOR decision 2026-12-16), proven at the unit level. */
 const createWithOptions = async (http: Http): Promise<string> => {
   const flat = { amount: 5000, period: 'P4W' };
-  const threeCycles = {
+  const sixWeeks = {
     amount: 13000,
-    period: 'P12W',
+    period: 'P6W',
     renewal: { amount: 5000, period: 'P4W' },
   };
   const body = {
     externalUserId: CALLER,
     currency: 0,
     ...flat,
-    options: [flat, threeCycles],
+    options: [flat, sixWeeks],
   };
   const notListed = await createSession(http, {
     ...body,
-    options: [threeCycles],
+    options: [sixWeeks],
   });
   assert.equal(notListed.status, 400, 'flat terms not among the options → 400');
   const id = await sessionIdOf(await createSession(http, body), 'create');
@@ -119,7 +127,7 @@ const createWithOptions = async (http: Http): Promise<string> => {
     (read['options'] as Json[]).map((o) => [o['amount'], o['period']]),
     [
       [5000, 'P4W'],
-      [13000, 'P12W'],
+      [13000, 'P6W'],
     ],
   );
   return id;
@@ -137,13 +145,13 @@ const callerOptions = async (http: Http) => {
   assert.equal(
     await scalar(
       http,
-      `SELECT amount || '|' || period || '|' || ("currentPeriodEnd" - "currentPeriodStart" = interval '84 days')
+      `SELECT amount || '|' || period || '|' || ("currentPeriodEnd" - "currentPeriodStart" = interval '42 days')
          FROM payments WHERE "externalUserId" = '${CALLER}'`,
     ),
     '5000|P4W|true',
-    'the option bought 12 weeks; the sub renews at its renewal terms',
+    'the option bought 6 weeks; the sub renews at its renewal terms',
   );
-  assert.equal(await succeededPayload(http, CALLER), '13000|P12W|-');
+  assert.equal(await succeededPayload(http, CALLER), '13000|P6W|-');
 };
 
 const callerOptionsScenario: Scenario = {
@@ -173,9 +181,26 @@ const manualCycles = async (http: Http, sub: Payment) => {
       [180000, 6],
     ],
   );
-  const order = await payCard(http, id, 1);
-  assert.deepEqual(order, { orderReference: `${id}_c3`, amount: 900 });
-  await approve(http, order);
+  // Several cycles are a crypto offer (OPERATOR decision 2026-12-16): card is refused.
+  const byCard = await pay(http, id, PaymentMethod.Card, 1);
+  assert.equal(byCard.status, 409, 'three cycles by card → 409');
+  assert.equal(byCard.body['code'], 'option_unavailable');
+  const byCrypto = await pay(http, id, PaymentMethod.Crypto, 1);
+  assert.deepEqual(byCrypto, {
+    status: 200,
+    body: { kind: 'redirect', url: `${WHITEPAY_PAY_URL}/${id}_c3` },
+  });
+  assert.deepEqual(
+    whitePayOrderFor(`${id}_c3`),
+    { amount: 900, currency: 'USD' },
+    'WhitePay is asked for 3x',
+  );
+  // Paid before the paid-through end, so the three periods stack on it.
+  await whitePayCallback(http, 'COMPLETE', {
+    ref: `${id}_c3`,
+    amount: 900,
+    at: new Date('2026-11-30T12:00:00Z'),
+  });
   assert.equal(
     await scalar(
       http,
@@ -189,7 +214,7 @@ const manualCycles = async (http: Http, sub: Payment) => {
 };
 
 const manualCyclesScenario: Scenario = {
-  name: 'options: a 3-cycle manual renewal charges 3x, stacks 3 periods, keeps the base terms',
+  name: 'options: a 3-cycle manual renewal is refused by card, charges 3x in crypto, stacks 3 periods, keeps the base terms',
   run: async ({ baseUrl, query }) => {
     const http = await httpContext(baseUrl, query, 'cycles-svc');
     const subOf = await seedSubs([
@@ -198,9 +223,12 @@ const manualCyclesScenario: Scenario = {
         end: END,
         method: PaymentMethod.Crypto,
         token: null,
+        currency: Currency.USD,
       },
     ]);
-    await manualCycles(http, subOf(MANUAL));
+    await withWhitePayApp(async (url) => {
+      await manualCycles(await onApp(http, url), subOf(MANUAL));
+    });
   },
 };
 

@@ -94,6 +94,11 @@ const sub = (over: Partial<Payment> = {}): Payment => ({
   ...over,
 });
 
+/** Several cycles are a crypto offer (OPERATOR decision 2026-12-16): the cycle mechanics
+ * below run on a crypto sub. */
+const cryptoSub = (over: Partial<Payment> = {}): Payment =>
+  sub({ method: PaymentMethod.Crypto, recurringTokenRef: null, ...over });
+
 const mint = (repo: CheckoutRepo, config: AppConfig, row: Payment) =>
   Effect.runSync(payNowMinter(repo, config)(row));
 
@@ -129,9 +134,9 @@ const foreignSession = (key: string): CheckoutSession => ({
 describe('payNowMinter', () => {
   test('(i) one link per (sub, due date): the second call reuses the row and its stored cycles', () => {
     const { repo, inserts } = fakeRepo();
-    const first = mint(repo, configOf([1, 3, 6]), sub());
+    const first = mint(repo, configOf([1, 3, 6]), cryptoSub());
     // The knob changed between the two notices: the stored row still decides.
-    const second = mint(repo, configOf([1]), sub());
+    const second = mint(repo, configOf([1]), cryptoSub());
 
     expect(inserts).toHaveLength(1);
     expect(inserts[0]).toMatchObject({
@@ -172,9 +177,40 @@ describe('payNowMinter', () => {
     expect(one.cycleOptions).toEqual([1]);
 
     const triple = fakeRepo();
-    const three = mint(triple.repo, configOf([1, 3, 6]), sub());
+    const three = mint(triple.repo, configOf([1, 3, 6]), cryptoSub());
     expect(triple.inserts[0]?.options).toHaveLength(3);
     expect(three.cycleOptions).toEqual([1, 3, 6]);
+  });
+});
+
+// OPERATOR decision 2026-12-16: a card renews one cycle at a time.
+describe('payNowMinter for a card sub', () => {
+  test('(vii) a card link stored with 1/3/6 before the card rule is advertised as [1]', () => {
+    const key = `paynow:pay_1:${DUE.getTime().toString()}`;
+    const legacy: CheckoutSession = {
+      ...foreignSession(key),
+      id: 'chk_legacy',
+      externalUserId: 'sp:1',
+      origin: 'prolong',
+      renewalOf: 'pay_1',
+      options: [{ cycles: 1 }, { cycles: 3 }, { cycles: 6 }],
+    };
+    const { repo, inserts } = fakeRepo([legacy]);
+
+    const link = mint(repo, configOf([1, 3, 6]), sub());
+
+    expect(inserts).toHaveLength(0);
+    expect(link.checkoutUrl).toBe(`${BASE_URL}/checkout/chk_legacy`);
+    expect(link.cycleOptions).toEqual([1]);
+  });
+
+  test('(vi) a card sub is offered the single cycle whatever the knob says', () => {
+    const { repo, inserts } = fakeRepo();
+
+    const link = mint(repo, configOf([1, 3, 6]), sub());
+
+    expect(inserts[0]?.options).toBeNull();
+    expect(link.cycleOptions).toEqual([1]);
   });
 });
 

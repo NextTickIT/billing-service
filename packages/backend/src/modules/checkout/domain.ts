@@ -186,6 +186,44 @@ export const cycleOptions = (
 ): readonly CheckoutCycleOption[] | null =>
   cycles.length > 1 ? cycles.map((n) => ({ cycles: n })) : null;
 
+/**
+ * The cycle counts a renewal link for a sub paying by `method` offers: the configured
+ * ones for crypto, a single cycle for card (OPERATOR decision 2026-12-16 — a card renews
+ * one cycle at a time).
+ */
+export const renewalCycles = (
+  method: PaymentMethod,
+  configured: readonly number[],
+): readonly number[] => (method === PaymentMethod.Crypto ? configured : [1]);
+
+/** Whether `method` may pay a choice of `cycles` (null: the session sells no cycles).
+ * Several cycles at once are crypto-only, whatever the session was minted with. */
+export const cyclesPayableBy = (
+  method: PaymentMethod,
+  cycles: number | null,
+): boolean =>
+  cycles === null || cycles === 1 || method === PaymentMethod.Crypto;
+
+/** A cycle is four weeks, as the page labels caller options. */
+const CYCLE_WEEKS = 4;
+
+/**
+ * How many cycles a pick buys at once: a renewal option's own `cycles`, or a caller
+ * option whose period is a whole number of 4-week cycles (P12W = 3, as the page shows it
+ * — the SendPulse renewal block sends P4W / P12W / P24W). The default pick and any other
+ * period count as one.
+ */
+export const pickCycles = (picked: PickedOption): number => {
+  if (picked.chosen.cycles !== null) {
+    return picked.chosen.cycles;
+  }
+  if (picked.choice.kind !== 'option') {
+    return 1;
+  }
+  const weeks = Number(/^P(\d+)W$/.exec(picked.chosen.terms.period)?.[1] ?? 0);
+  return weeks > 0 && weeks % CYCLE_WEEKS === 0 ? weeks / CYCLE_WEEKS : 1;
+};
+
 /** The cycle counts a session's page offers: `[1]` when it sells no cycles. */
 export const offeredCycles = (session: CheckoutSession): readonly number[] => {
   const cycles = (session.options ?? []).filter(isCycleOption);

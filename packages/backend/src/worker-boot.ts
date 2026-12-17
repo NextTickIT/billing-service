@@ -81,6 +81,7 @@ import {
   manualRenewalSession,
   offeredCycles,
   prolongSession,
+  renewalCycles,
 } from '@/modules/checkout/domain.js';
 import { EXTERNAL_USER_ID_CHANGE } from '@/modules/identity/contracts.js';
 import { externalUserIdChangedNotify } from '@/modules/identity/domain.js';
@@ -272,7 +273,10 @@ export const payNowMinter =
       }
       const idempotencyKey = `paynow:${sub.id}:${sub.nextPaymentDate.getTime().toString()}`;
       const id = `chk_${randomUUID()}`;
-      const cycles = config.scheduler.manualRenewalCycleOptions;
+      const cycles = renewalCycles(
+        sub.method,
+        config.scheduler.manualRenewalCycleOptions,
+      );
       const inserted = yield* repo.insert({
         ...prolongSession(sub, id, sub.nextPaymentDate, idempotencyKey),
         options: cycleOptions(cycles),
@@ -296,9 +300,11 @@ export const payNowMinter =
         );
         return NO_PAY_NOW;
       }
+      // A card link minted before the card rule (2026-12-16) may still store 1/3/6:
+      // advertise only what this sub's method may pay.
       return {
         checkoutUrl: checkoutPath(config.checkoutBaseUrl, existing.value.id),
-        cycleOptions: offeredCycles(existing.value),
+        cycleOptions: renewalCycles(sub.method, offeredCycles(existing.value)),
       };
     });
 
