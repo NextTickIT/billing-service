@@ -85,6 +85,48 @@ it.effect(
   },
 );
 
+it.effect(
+  'a bonus defer reaches its flow with the reason, days and new end',
+  () => {
+    const calls: Recorded[] = [];
+    return connectorFor(
+      recordingFetch(200, { success: true, data: [] }, calls),
+      { payment_deferred: 'flow_defer' },
+    )
+      .deliver(
+        event({
+          id: 'evt_bonus',
+          name: 'payment_deferred',
+          payload: {
+            newPeriodEnd: '2027-01-26T09:00:00.000Z',
+            days: 28,
+            reason: 'bonus',
+            revision: 2,
+          },
+        }),
+      )
+      .pipe(
+        Effect.map(() => {
+          expect(calls.map((c) => c.body)).toEqual([
+            {
+              contact_id: 'contact_9',
+              flow_id: 'flow_defer',
+              external_data: {
+                newPeriodEnd: '2027-01-26T09:00:00.000Z',
+                newPeriodEnd_formatted: '26.01.2027',
+                days: 28,
+                reason: 'bonus',
+                revision: 2,
+                event: 'payment_deferred',
+                event_id: 'evt_bonus',
+              },
+            },
+          ]);
+        }),
+      );
+  },
+);
+
 it.effect('skips an event with no externalUserId (no call)', () => {
   const calls: Recorded[] = [];
   return connectorFor(recordingFetch(200, { success: true }, calls), {

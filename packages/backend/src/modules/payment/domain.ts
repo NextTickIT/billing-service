@@ -945,6 +945,48 @@ export const operatorDeferBlocked = (
   !target.charged &&
   target.nextPaymentDate.getTime() <= nowMillis;
 
+/** The most days one bonus defer may add. */
+const MAX_BONUS_DAYS = 30;
+
+export const isBonusDays = (days: number): boolean =>
+  days >= 1 && days <= MAX_BONUS_DAYS;
+
+/** What a bonus defer decides on, read under the payment's row lock. */
+export type BonusTarget = Pick<
+  Payment,
+  'status' | 'cancelRequestedAt' | 'nextPaymentDate'
+>;
+
+export type BonusDecision = Exclude<
+  HandoverDecision,
+  { readonly kind: 'unchanged' }
+>;
+
+/**
+ * The bonus defer's rule: free days go only to a payment that is Active, keeps renewing
+ * and has no charge due. A due charge is refused on EVERY payment, not only a card check:
+ * the scheduler may be charging it right now with no lock held, and that charge's credit
+ * and the bonus would race. Only that refusal passes with time, so the lasting ones are
+ * checked first.
+ */
+export const bonusDecision = (
+  target: BonusTarget,
+  nowMillis: number,
+): BonusDecision => {
+  if (target.status !== PaymentStatus.Active) {
+    return {
+      ...refuse('not_active', 'only an active payment can be deferred'),
+      paymentStatus: target.status,
+    };
+  }
+  if (target.cancelRequestedAt !== null) {
+    return refuse('cancelling', 'the payment has a cancel requested');
+  }
+  return target.nextPaymentDate.getTime() <= nowMillis
+    ? refuse('charge_in_flight', 'the next charge is due')
+    : { kind: 'defer' };
+};
+
 /** The whole days a handover defer moved the date, for display only. */
 export const wholeDaysBetween = (from: Date, to: Date): number =>
   Math.floor((to.getTime() - from.getTime()) / DAY_MS);

@@ -56,8 +56,10 @@ import {
   type PaymentListFilter,
 } from '@/modules/payment/data-access.js';
 import {
+  bonusDecision,
   campaignDecision,
   handoverDecision,
+  isBonusDays,
   operatorDeferBlocked,
   wholeDaysBetween,
 } from '@/modules/payment/domain.js';
@@ -347,9 +349,25 @@ interface DeferRecord {
   readonly actor: string;
   readonly payment: Payment;
   readonly days: number;
-  readonly reason?: 'handover' | 'campaign';
+  readonly reason?: 'handover' | 'campaign' | 'bonus';
   readonly deferred: DeferredTo;
 }
+
+/**
+ * The queue key of a defer's notify, keyed on the anchor this deferral established:
+ * deterministic from (payment, days) rather than on a wall-clock read. The HTTP
+ * idempotency ledger already collapses a resent request; this makes the QUEUE message
+ * dedupe on its own terms too, so a redelivery cannot grant a second message for one
+ * grant. A bonus also names its revision: a refund moves the end back, so a later bonus
+ * can reach an end an earlier one already used, and its notify must not be dropped as that
+ * one's duplicate (the CRM would never hear of the days).
+ */
+const deferNotifyKey = ({ payment, reason, deferred }: DeferRecord): string => {
+  const key = `defer:${payment.id}:${deferred.newPeriodEnd.toISOString()}`;
+  return reason === 'bonus'
+    ? `${key}:bonus:${deferred.revision.toString()}`
+    : key;
+};
 
 /** Audit a defer and enqueue its `payment_deferred` notify, in the caller's transaction. */
 const recordDefer = (sql: SqlClient.SqlClient, record: DeferRecord) =>
@@ -366,11 +384,7 @@ const recordDefer = (sql: SqlClient.SqlClient, record: DeferRecord) =>
     });
     yield* enqueue(sql)({
       messageType: PAYMENT_DEFER,
-      // Keyed on the anchor this deferral established — deterministic from (payment,
-      // days) — rather than on a wall-clock read. The HTTP idempotency ledger already
-      // collapses a resent request; this makes the QUEUE message dedupe on its own terms
-      // too, so a redelivery cannot grant a second message for one grant.
-      idemKey: `defer:${payment.id}:${deferred.newPeriodEnd.toISOString()}`,
+      idemKey: deferNotifyKey(record),
       payload: {
         paymentId: payment.id,
         externalUserId: payment.externalUserId,
@@ -553,12 +567,81 @@ const handoverDefer = (body: DeferRequest, request: FastifyRequest) =>
     )(applyHandover(sql, found.value, deferTo));
   });
 
-/** Operator defers (`{days}`, BFF secret + operator session) and handover defers
- * (`{reason:'handover', deferTo}`, service token) share the route; the body picks. */
-const deferPayment = (body: DeferRequest, request: FastifyRequest) =>
-  body.reason === 'handover'
-    ? handoverDefer(body, request)
-    : operatorDefer(body.days, request);
+/**
+ * Apply a bonus defer: lock the payment, re-read it, decide (`bonusDecision`) and write on
+ * that one state. Runs inside the ledger's transaction, so the lock holds through the
+ * audit and the notify; a refusal rolls the claim back and the same key may be retried.
+ */
+const applyBonus = (sql: SqlClient.SqlClient, id: string, days: number) =>
+  Effect.gen(function* () {
+    const repo = makePaymentRepo(sql);
+    const locked = yield* repo.lockById(id);
+    if (Option.isNone(locked)) {
+      return yield* Effect.fail(new NotFound({ resource: 'payment' }));
+    }
+    const payment = locked.value;
+    const decision = bonusDecision(payment, yield* Clock.currentTimeMillis);
+    if (decision.kind === 'refuse') {
+      return yield* Effect.fail(new DeferRefused(decision));
+    }
+    const deferred = yield* repo.defer(id, days);
+    if (Option.isNone(deferred)) {
+      return yield* Effect.dieMessage(`bonus defer: ${id} changed under lock`);
+    }
+    return yield* recordDefer(sql, {
+      actor: 'service',
+      payment,
+      days,
+      reason: 'bonus',
+      deferred: deferred.value,
+    });
+  });
+
+/**
+ * The bonus defer: the shared service token, a relative `days`, and a required
+ * Idempotency-Key, without which a retry would grant the days twice.
+ */
+const bonusDefer = (body: DeferRequest, request: FastifyRequest) =>
+  Effect.gen(function* () {
+    yield* serviceActor(request);
+    yield* assertIdempotencyKey(request);
+    const { days, deferTo } = body;
+    const key = idempotencyKeyOf(request);
+    if (
+      days === undefined ||
+      !isBonusDays(days) ||
+      deferTo !== undefined ||
+      key === null
+    ) {
+      return yield* Effect.fail(
+        new DeferRefused({
+          code: 'invalid_request',
+          reason:
+            'a bonus defer takes days from 1 to 30 (not deferTo) and an Idempotency-Key',
+        }),
+      );
+    }
+    const sql = yield* SqlClient.SqlClient;
+    return yield* withIdempotencyKey(
+      'payment.defer',
+      key,
+      DeferAccepted,
+    )(applyBonus(sql, readId(request), days));
+  });
+
+/** Operator defers (`{days}`, BFF secret + operator session), handover defers
+ * (`{reason:'handover', deferTo}`) and bonus defers (`{reason:'bonus', days}`), both on
+ * the service token, share the route; the body's `reason` alone picks. */
+const deferPayment = (body: DeferRequest, request: FastifyRequest) => {
+  switch (body.reason) {
+    case 'handover':
+      return handoverDefer(body, request);
+    case 'bonus':
+      return bonusDefer(body, request);
+    case undefined:
+      return operatorDefer(body.days, request);
+  }
+};
 
 /** The campaign apply-offer serves: the CRM stamps it on the campaign checkout. */
 const CAMPAIGN = 'bf2026';

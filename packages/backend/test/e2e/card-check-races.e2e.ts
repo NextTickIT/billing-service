@@ -114,7 +114,7 @@ export const awaitWaiters = (n: number) =>
   });
 
 /** Hold `lock`'s row lock in its own transaction until the gate opens. */
-const holdLock = (
+export const holdLock = (
   run: OnWorker,
   gate: Gate,
   lock: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown>,
@@ -125,7 +125,7 @@ const holdLock = (
     ),
   );
 
-const reached = (run: OnWorker, gate: Gate) =>
+export const reached = (run: OnWorker, gate: Gate) =>
   run(Deferred.await(gate.reached));
 
 /** A card-check payment for `contact`, activated through create → verify. */

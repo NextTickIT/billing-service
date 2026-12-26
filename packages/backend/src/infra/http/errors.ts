@@ -179,14 +179,15 @@ export type DeferRefusal =
   | 'not_active'
   | 'not_card_check'
   | 'charged'
+  | 'cancelling'
   | 'charge_in_flight'
   | 'out_of_bounds';
 
 /**
- * A defer the payment does not admit (422): a handover defer outside its shape, or any
- * defer of a card-check payment whose first charge is due and untaken (`charge_in_flight`). `code` is what the caller branches
- * on; `paymentStatus` is the payment's status under lock when the refusal is `not_active`
- * (a Cancelled or RenewalFailed payment has nothing left to protect).
+ * A defer the payment does not admit (422): a handover or bonus defer outside its shape
+ * or rule, or an operator defer of a card-check payment whose first charge is due and
+ * untaken (`charge_in_flight`). `code` is what the caller branches on; `paymentStatus`
+ * is the payment's status under lock when the refusal is `not_active` (a Cancelled or RenewalFailed payment has nothing left to protect).
  */
 export class DeferRefused extends Data.TaggedError('DeferRefused')<{
   readonly code: DeferRefusal;

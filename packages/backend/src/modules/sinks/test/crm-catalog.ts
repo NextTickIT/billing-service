@@ -89,7 +89,7 @@ export const CRM_STANDARD_CATALOG = {
     subscription_id: NonEmpty,
     new_period_end: IsoTimestamp,
     days: Schema.Int,
-    reason: optionalKey(Schema.Literal('handover', 'campaign')),
+    reason: optionalKey(Schema.Literal('handover', 'campaign', 'bonus')),
     revision: optionalKey(Schema.Int.pipe(Schema.greaterThanOrEqualTo(0))),
   }),
   renewal_cancelled: Schema.Struct({

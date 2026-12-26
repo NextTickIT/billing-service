@@ -112,7 +112,7 @@ it.effect('paymentDeferred: id is deterministic from paymentId and at', () =>
   }),
 );
 
-it.effect.each(['handover', 'campaign'] as const)(
+it.effect.each(['handover', 'campaign', 'bonus'] as const)(
   'deferNotify: a %s defer is published with its reason',
   (reason) =>
     Effect.gen(function* () {

@@ -1029,6 +1029,13 @@ const operatorDefer = {
   revision: 1,
 };
 
+const bonusDefer = {
+  newPeriodEnd: '2027-01-26T00:00:00.000Z',
+  days: 28,
+  reason: 'bonus',
+  revision: 3,
+};
+
 describe('makeCrmConnector — the handover defer', () => {
   it.effect.each([
     ['a handover defer', 'payment_deferred', handover, 'validated', DELIVERED],
@@ -1061,6 +1068,8 @@ describe('makeCrmConnector — the handover defer', () => {
       'rejected',
       PERMANENT,
     ],
+    ['a bonus defer', 'payment_deferred', bonusDefer, 'validated', DELIVERED],
+    ['a bonus defer', 'payment_deferred', bonusDefer, 'rejected', PERMANENT],
     // Only a payment_deferred is a handover defer, whatever another payload says.
     [
       'a "handover" reason on another kind',

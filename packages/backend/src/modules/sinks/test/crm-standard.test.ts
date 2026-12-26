@@ -335,6 +335,29 @@ const EMITTED: readonly (readonly [
     },
   ],
   [
+    'a bonus defer',
+    paymentDeferred(
+      {
+        paymentId: PAYMENT_ID,
+        externalUserId: CONTACT,
+        newPeriodEnd: '2027-01-26T09:00:00.000Z',
+        days: 28,
+        at: PAID_AT.getTime(),
+        reason: 'bonus',
+        revision: 2,
+      },
+      PAID_AT,
+    ),
+    'subscription_deferred',
+    {
+      subscription_id: PAYMENT_ID,
+      new_period_end: '2027-01-26T09:00:00.000Z',
+      days: 28,
+      reason: 'bonus',
+      revision: 2,
+    },
+  ],
+  [
     'a renewal without a token',
     paymentManualRequired(
       { ...payment, method: PaymentMethod.Crypto, recurringTokenRef: null },
