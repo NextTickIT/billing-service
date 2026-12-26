@@ -554,6 +554,44 @@ const sameMillisecond: Scenario = {
   },
 };
 
+/** The first bonus's notify fails and is retried after the second: the stored events
+ * still order as the grants did, since the CRM lets the latest one set the end. */
+const processedInReverse: Scenario = {
+  name: 'bonus defer: two bonuses processed in reverse order are stored with their grant times, in revision order',
+  run: async ({ baseUrl, query }) => {
+    const http = await httpContext(baseUrl, query, 'bonus-reverse');
+    const payment = await seedPayment({
+      contact: 'sp:bonus-reverse',
+      next: inDays(10),
+      firstCharge: 'now',
+    });
+    await defer(http, payment.id, { body: bonus(BONUS_DAYS) });
+    await defer(http, payment.id, { body: bonus(BONUS_DAYS) });
+    const [first, second] = JSON.parse(
+      await scalar(
+        http,
+        `SELECT json_agg(payload ORDER BY (payload->>'revision')::int) FROM messages WHERE "messageType" = 'payment_defer'`,
+      ),
+    ) as readonly { readonly at: number }[];
+    assert.ok(first !== undefined && second !== undefined, 'two notifies');
+
+    await onDb(
+      Effect.flatMap(Outbox, (outbox) =>
+        Effect.forEach([second, first], deferNotify(outbox.publish)),
+      ),
+    );
+
+    assert.ok(first.at < second.at, 'the grants are stamped in revision order');
+    assert.equal(
+      await scalar(
+        http,
+        `SELECT string_agg((payload->>'revision') || ':' || (extract(epoch FROM "occurredAt") * 1000)::bigint, ',' ORDER BY "occurredAt") FROM domain_events WHERE "aggregateId" = '${payment.id}' AND name = 'payment_deferred'`,
+      ),
+      `1:${String(first.at)},2:${String(second.at)}`,
+    );
+  },
+};
+
 // ---------------------------------------------------------------------------------
 // a bonus next to money: a refund after it, a paid prolongation beside it
 // ---------------------------------------------------------------------------------
@@ -697,6 +735,7 @@ export const bonusDeferScenarios: readonly Scenario[] = [
   twoBonuses,
   reusedEnd,
   sameMillisecond,
+  processedInReverse,
   races,
   refundAfterBonus,
   prolongationRace,

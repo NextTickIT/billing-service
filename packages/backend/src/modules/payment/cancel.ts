@@ -82,7 +82,9 @@ export const paymentDeferred = (
 ): PaymentDeferredEvent => ({
   id: deferredEventId(notify),
   name: 'payment_deferred',
-  occurredAt: now,
+  // The CRM lets the latest defer set the access end, so a bonus carries the time of its
+  // grant: one retried after the next bonus must not look newer than it.
+  occurredAt: notify.reason === 'bonus' ? new Date(notify.at) : now,
   correlationId: notify.paymentId,
   externalUserId: notify.externalUserId,
   aggregateId: notify.paymentId,

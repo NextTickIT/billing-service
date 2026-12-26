@@ -136,6 +136,30 @@ it.each(['handover', 'campaign'] as const)(
   },
 );
 
+it('paymentDeferred: a bonus processed late occurred when it was granted', () => {
+  const grantedAt = new Date('2026-08-12T09:00:00Z');
+
+  const event = paymentDeferred(
+    { ...deferNotify, reason: 'bonus', at: grantedAt.getTime() },
+    now,
+  );
+
+  expect(event.occurredAt).toEqual(grantedAt);
+});
+
+it.each([
+  ['an operator', {}],
+  ['a handover', { reason: 'handover' }],
+  ['a campaign', { reason: 'campaign' }],
+] as const)(
+  'paymentDeferred: %s defer occurred when it was processed',
+  (_label, over) => {
+    const event = paymentDeferred({ ...deferNotify, ...over }, now);
+
+    expect(event.occurredAt).toEqual(now);
+  },
+);
+
 it.effect.each(['handover', 'campaign', 'bonus'] as const)(
   'deferNotify: a %s defer is published with its reason',
   (reason) =>
