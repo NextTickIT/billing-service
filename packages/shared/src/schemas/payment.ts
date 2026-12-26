@@ -249,14 +249,14 @@ export type HandoverDeferRequest = Schema.Schema.Type<
 >;
 
 /**
- * POST /api/payment/:id/defer body as the route decodes it: an operator defer (`days`) or
- * a handover defer (`reason` + `deferTo`). Loose on purpose: which fields may appear
- * together is the route's rule (a 422), so a mixed body cannot fall through to the other
- * branch by having its extra key dropped.
+ * POST /api/payment/:id/defer body as the route decodes it: an operator defer (`days`), a
+ * handover defer (`reason` + `deferTo`) or a bonus defer (`reason` + `days`). Loose on
+ * purpose: which fields may appear together is the route's rule (a 422), so a mixed body
+ * cannot fall through to another branch by having its extra key dropped.
  */
 export const DeferRequest = Schema.Struct({
   days: Schema.optional(Schema.Int),
-  reason: Schema.optional(Schema.Literal('handover')),
+  reason: Schema.optional(Schema.Literal('handover', 'bonus')),
   deferTo: Schema.optional(Schema.Date),
 });
 

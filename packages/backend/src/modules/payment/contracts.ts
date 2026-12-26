@@ -50,15 +50,15 @@ export const ReactivateNotify = Schema.Struct({
 export type ReactivateNotify = Schema.Schema.Type<typeof ReactivateNotify>;
 
 /** payment_defer payload: the new paid-through date + the granted day count, the defer
- * revision the date-moving UPDATE set, and `reason` for a handover or campaign defer. `revision` is 0
- * on a message enqueued before it existed. */
+ * revision the date-moving UPDATE set, and `reason` for a handover, campaign or bonus defer.
+ * `revision` is 0 on a message enqueued before it existed. */
 export const DeferNotify = Schema.Struct({
   paymentId: Schema.String,
   externalUserId: Schema.String,
   newPeriodEnd: Schema.String,
   days: Schema.Int,
   at: Schema.Number,
-  reason: Schema.optional(Schema.Literal('handover', 'campaign')),
+  reason: Schema.optional(Schema.Literal('handover', 'campaign', 'bonus')),
   revision: Schema.optionalWith(Schema.Int, { default: () => 0 }),
 });
 
