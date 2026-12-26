@@ -85,7 +85,7 @@ const verify = (ref: string): Charge =>
   });
 
 /** An Approved card callback for a priced order (major units in `amount`). */
-const approved = (ref: string, amount: string): Charge =>
+export const approved = (ref: string, amount: string): Charge =>
   normalizeCallback({
     orderReference: ref,
     transactionStatus: 'Approved',
@@ -95,7 +95,7 @@ const approved = (ref: string, amount: string): Charge =>
     createdDate: String(Math.floor(Date.now() / 1000)),
   });
 
-const settle = (charge: Charge) =>
+export const settle = (charge: Charge) =>
   Effect.flatMap(settlementHandler(), (handle) => handle(asPayload(charge)));
 
 /** Wait until at least `n` backends of this database wait on a lock. */

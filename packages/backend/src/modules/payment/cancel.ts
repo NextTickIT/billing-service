@@ -66,13 +66,21 @@ export const paymentReactivated = (
   payload: {},
 });
 
+/** The outbox drops an event whose id it already holds, and two bonuses of one payment can
+ * share a millisecond, so a bonus is named by its revision, unique on the payment. The
+ * other defers keep the id they have always had. */
+const deferredEventId = (notify: DeferNotify): string =>
+  notify.reason === 'bonus'
+    ? `evt_${notify.paymentId}_deferred_bonus_${notify.revision.toString()}`
+    : `evt_${notify.paymentId}_deferred_${notify.at.toString()}`;
+
 /** payment_deferred envelope: N free days granted (or, `handover`, the first charge of a
  * card-check payment moved); carries the new period end and the defer revision. */
 export const paymentDeferred = (
   notify: DeferNotify,
   now: Date,
 ): PaymentDeferredEvent => ({
-  id: `evt_${notify.paymentId}_deferred_${notify.at.toString()}`,
+  id: deferredEventId(notify),
   name: 'payment_deferred',
   occurredAt: now,
   correlationId: notify.paymentId,

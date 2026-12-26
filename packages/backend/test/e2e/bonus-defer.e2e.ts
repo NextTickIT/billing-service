@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
 import { PaymentStatus } from '@billing-service/shared';
+import { Effect } from 'effect';
 
 import { loadConfig } from '@/config.js';
 import {
@@ -12,14 +13,19 @@ import {
   withWorker,
 } from '@/modules/charge/test/e2e-harness.js';
 
+import { Outbox } from '@/modules/outbox/domain.js';
+import { deferNotify } from '@/modules/payment/cancel.js';
+
 import {
   activate,
+  approved,
   awaitWaiters,
   gatedTick,
   holdLock,
   makeDue,
   reached,
   refusalOf,
+  settle,
 } from './card-check-races.e2e.js';
 import {
   auditRevisions,
@@ -30,10 +36,20 @@ import {
   operatorCookie,
   operatorDefer,
   seedPayment,
+  verifyCallback,
   withCardCheckApp,
 } from './card-check.e2e.js';
 import type { Scenario } from './http-harness.js';
-import { type Http, httpContext, type Json, scalar } from './prolong.e2e.js';
+import {
+  callProlong,
+  createSession,
+  type Http,
+  httpContext,
+  type Json,
+  onDb,
+  scalar,
+  sessionIdOf,
+} from './prolong.e2e.js';
 
 /**
  * HTTP e2e for the bonus defer: `{reason:'bonus', days}` on the shared service token. What
@@ -505,6 +521,174 @@ const races: Scenario = {
   },
 };
 
+/** Two notifies stamped in one millisecond, each delivered twice by the queue. */
+const sameMillisecond: Scenario = {
+  name: 'bonus defer: two bonuses stamped in the same millisecond publish two events; redelivering either adds none',
+  run: async ({ baseUrl, query }) => {
+    const http = await httpContext(baseUrl, query, 'bonus-ms');
+    const next = inDays(10);
+    const payment = await seedPayment({
+      contact: 'sp:bonus-ms',
+      next,
+      firstCharge: 'now',
+    });
+    const notifyOf = (revision: number) => ({
+      paymentId: payment.id,
+      externalUserId: 'sp:bonus-ms',
+      newPeriodEnd: plusDays(next, revision * BONUS_DAYS).toISOString(),
+      days: BONUS_DAYS,
+      at: 1_798_270_000_000,
+      reason: 'bonus',
+      revision,
+    });
+
+    await onDb(
+      Effect.flatMap(Outbox, (outbox) =>
+        Effect.forEach([1, 2, 1, 2], (revision) =>
+          deferNotify(outbox.publish)(notifyOf(revision)),
+        ),
+      ),
+    );
+
+    assert.equal(await deferredEvents(http, payment.id), '1:bonus,2:bonus');
+  },
+};
+
+// ---------------------------------------------------------------------------------
+// a bonus next to money: a refund after it, a paid prolongation beside it
+// ---------------------------------------------------------------------------------
+
+/** Not the plan's 28 days, so a lost bonus and a lost paid period look different. */
+const OTHER_DAYS = 20;
+const PLAN_DAYS = 28;
+const MONEY = { amount: '50', currency: 'USD' };
+
+const prolongSessionOf = async (http: Http, contact: string) =>
+  sessionIdOf(await callProlong(http, contact), `prolong ${contact}`);
+
+const paymentIdOf = (http: Http, contact: string) =>
+  scalar(http, `SELECT id FROM payments WHERE "externalUserId" = '${contact}'`);
+
+const endOf = async (http: Http, id: string) =>
+  new Date(Number((await nextOf(http, id)).split('|')[0]));
+
+/** Two paid periods, a bonus on top, then the second order refunded by callback. */
+const refundAfterBonus: Scenario = {
+  name: 'bonus defer: a refund of the period a bonus was added to takes the paid period back and keeps the free days',
+  run: async ({ baseUrl, query }) => {
+    const http = await httpContext(baseUrl, query, 'bonus-refund');
+    const contact = 'sp:bonus-refund';
+    const first = await sessionIdOf(
+      await createSession(http, {
+        externalUserId: contact,
+        amount: 5000,
+        currency: 1,
+        period: 'P4W',
+      }),
+      'create',
+    );
+    await verifyCallback(http, first, {
+      ...MONEY,
+      transactionStatus: 'Approved',
+    });
+    const id = await paymentIdOf(http, contact);
+    const firstEnd = await endOf(http, id);
+    const second = await prolongSessionOf(http, contact);
+    await verifyCallback(http, second, {
+      ...MONEY,
+      transactionStatus: 'Approved',
+    });
+    const granted = await defer(http, id, { body: bonus(OTHER_DAYS) });
+
+    await verifyCallback(http, second, {
+      ...MONEY,
+      transactionStatus: 'Refunded',
+    });
+
+    const kept = plusDays(firstEnd, OTHER_DAYS);
+    assert.equal(
+      ((await granted.json()) as Json)['newPeriodEnd'],
+      plusDays(firstEnd, PLAN_DAYS + OTHER_DAYS).toISOString(),
+      'granted on top of both paid periods',
+    );
+    assert.equal(await nextOf(http, id), rowAt(kept, 1), 'the free days stay');
+    assert.equal(
+      await scalar(
+        http,
+        `SELECT payload->>'periodEnd' FROM domain_events WHERE name = 'payment_refunded' AND "aggregateId" = '${id}'`,
+      ),
+      kept.toISOString(),
+      'and the refund reports that end',
+    );
+  },
+};
+
+/** Hold the payment's row lock; resolves to the release, once the lock is taken. */
+const holdPayment = async (run: OnWorker, id: string) => {
+  const gate = await run(makeGate);
+  const holder = holdLock(
+    run,
+    gate,
+    (sql) => sql`SELECT id FROM payments WHERE id = ${id} FOR UPDATE`,
+  );
+  await reached(run, gate);
+  return async () => {
+    await run(openGate(gate));
+    await holder;
+  };
+};
+
+/** A bonus and a paid prolongation queued, in `order`, on one held payment lock. */
+const bonusBesideProlongation = async (
+  http: Http,
+  run: OnWorker,
+  order: 'bonus first' | 'payment first',
+) => {
+  const contact = `sp:bonus-${order.replace(' ', '-')}`;
+  const next = inDays(10);
+  const payment = await seedPayment({ contact, next, firstCharge: 'now' });
+  const session = await prolongSessionOf(http, contact);
+  const release = await holdPayment(run, payment.id);
+  const grantBonus = () => defer(http, payment.id, { body: bonus(OTHER_DAYS) });
+  const settlePayment = () => run(settle(approved(session, MONEY.amount)));
+  const calls =
+    order === 'bonus first'
+      ? { bonus: grantBonus(), paid: run(awaitWaiters(1)).then(settlePayment) }
+      : { paid: settlePayment(), bonus: run(awaitWaiters(1)).then(grantBonus) };
+  await run(awaitWaiters(2));
+
+  await release();
+  const [answer] = await Promise.all([calls.bonus, calls.paid]);
+  assert.equal(
+    await nextOf(http, payment.id),
+    rowAt(plusDays(next, PLAN_DAYS + OTHER_DAYS), 1),
+    `${order}: both extensions land`,
+  );
+  return { next, answer: (await answer.json()) as Json };
+};
+
+const prolongationRace: Scenario = {
+  name: 'bonus defer races: a bonus and a paid prolongation queued on one payment lock both land, in either order',
+  run: async ({ baseUrl, query }) => {
+    const http = await httpContext(baseUrl, query, 'bonus-prolong');
+    await withWorker(loadConfig(), async (run) => {
+      const early = await bonusBesideProlongation(http, run, 'bonus first');
+      const late = await bonusBesideProlongation(http, run, 'payment first');
+
+      assert.equal(
+        early.answer['newPeriodEnd'],
+        plusDays(early.next, OTHER_DAYS).toISOString(),
+        'the bonus went first',
+      );
+      assert.equal(
+        late.answer['newPeriodEnd'],
+        plusDays(late.next, PLAN_DAYS + OTHER_DAYS).toISOString(),
+        'the bonus went onto the paid period',
+      );
+    });
+  },
+};
+
 export const bonusDeferScenarios: readonly Scenario[] = [
   refusals,
   branches,
@@ -512,5 +696,8 @@ export const bonusDeferScenarios: readonly Scenario[] = [
   replays,
   twoBonuses,
   reusedEnd,
+  sameMillisecond,
   races,
+  refundAfterBonus,
+  prolongationRace,
 ];

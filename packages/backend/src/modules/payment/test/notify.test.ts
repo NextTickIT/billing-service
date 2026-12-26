@@ -112,6 +112,30 @@ it.effect('paymentDeferred: id is deterministic from paymentId and at', () =>
   }),
 );
 
+it('paymentDeferred: bonuses stamped in the same millisecond have their own ids, stable on a replay', () => {
+  const first = { ...deferNotify, reason: 'bonus', revision: 1 } as const;
+  const second = { ...first, revision: 2 };
+
+  const ids = [first, second, first].map(
+    (notify) => paymentDeferred(notify, now).id,
+  );
+
+  expect(ids).toEqual([
+    'evt_pay_abc_deferred_bonus_1',
+    'evt_pay_abc_deferred_bonus_2',
+    'evt_pay_abc_deferred_bonus_1',
+  ]);
+});
+
+it.each(['handover', 'campaign'] as const)(
+  'paymentDeferred: a %s defer keeps the id stamped with its time',
+  (reason) => {
+    const event = paymentDeferred({ ...deferNotify, reason }, now);
+
+    expect(event.id).toBe('evt_pay_abc_deferred_1700000001');
+  },
+);
+
 it.effect.each(['handover', 'campaign', 'bonus'] as const)(
   'deferNotify: a %s defer is published with its reason',
   (reason) =>
