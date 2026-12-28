@@ -15,9 +15,11 @@ import type { CheckoutRepo } from '@/modules/checkout/data-access.js';
 import {
   changeablePayment,
   isPageFlip,
+  isRetryable,
   isSwitchShaped,
   makeCheckoutApplier,
   planMethodChange,
+  verifyChargeMinor,
 } from '@/modules/checkout/domain.js';
 import type { PaymentRepo } from '@/modules/payment/data-access.js';
 import type { ApprovalLookup } from '@/modules/charge/contracts.js';
@@ -117,124 +119,103 @@ it.each([
 
 // ---- planMethodChange: the owed/active × target-method decision matrix ----
 
-it('active → crypto flips server-side (no payment): crypto has no free verify', () => {
-  const plan = planMethodChange(
-    paymentWith(PaymentStatus.Active),
-    CRYPTO,
-    true,
-    1,
-  );
-  expect(plan).toEqual({ action: 'flip' });
-});
-
-it('active → card runs a 0-amount verify when card-verify is enabled', () => {
-  const plan = planMethodChange(
-    paymentWith(PaymentStatus.Active),
-    CARD,
-    true,
-    1,
-  );
-  expect(plan).toEqual({ action: 'checkout', amount: 0, arrears: false });
-});
-
-it('active → card falls back to a minimal tokenizing charge when verify is off', () => {
-  const plan = planMethodChange(
-    paymentWith(PaymentStatus.Active),
-    CARD,
-    false,
-    1,
-  );
-  expect(plan).toEqual({ action: 'checkout', amount: 1, arrears: false });
-});
-
-it('owed → crypto bills the arrears amount (never a free flip)', () => {
-  for (const status of [PaymentStatus.PastDue, PaymentStatus.RenewalFailed]) {
-    const plan = planMethodChange(paymentWith(status), CRYPTO, true, 1);
-    expect(plan).toEqual({
-      action: 'checkout',
-      amount: 30000,
-      arrears: true,
-    });
-  }
-});
-
-it('owed → card bills the arrears amount (verify config ignored)', () => {
-  const plan = planMethodChange(
-    paymentWith(PaymentStatus.PastDue),
-    CARD,
-    true,
-    1,
-  );
-  expect(plan).toEqual({
-    action: 'checkout',
-    amount: 30000,
-    arrears: true,
-  });
-});
-
-// ---- method-less request: the payer picks on the page, so it is always a checkout ----
-
 const ARREARS = 30000;
-const TOKEN_CHARGE = 1;
-
-const VERIFY_PRICE = 0;
 
 it.each([
   {
     state: 'active',
     status: PaymentStatus.Active,
-    verify: true,
-    amount: VERIFY_PRICE,
-    arrears: false,
+    target: 'crypto',
+    method: CRYPTO,
+    expected: { action: 'flip' },
   },
   {
     state: 'active',
     status: PaymentStatus.Active,
-    verify: false,
-    amount: TOKEN_CHARGE,
-    arrears: false,
+    target: 'card',
+    method: CARD,
+    expected: { action: 'verify_charge' },
   },
   {
-    state: 'past due',
-    status: PaymentStatus.PastDue,
-    verify: true,
-    amount: ARREARS,
-    arrears: true,
+    state: 'active',
+    status: PaymentStatus.Active,
+    target: 'no method (the payer picks on the page)',
+    method: undefined,
+    expected: { action: 'verify_charge' },
   },
-  {
-    state: 'past due',
-    status: PaymentStatus.PastDue,
-    verify: false,
-    amount: ARREARS,
-    arrears: true,
-  },
-  {
-    state: 'renewal failed',
-    status: PaymentStatus.RenewalFailed,
-    verify: true,
-    amount: ARREARS,
-    arrears: true,
-  },
-  {
-    state: 'renewal failed',
-    status: PaymentStatus.RenewalFailed,
-    verify: false,
-    amount: ARREARS,
-    arrears: true,
-  },
-])(
-  'no target method on a $state sub (verify on: $verify) issues a checkout, never the flip',
-  ({ status, verify, amount, arrears }) => {
-    const plan = planMethodChange(
-      paymentWith(status),
-      undefined,
-      verify,
-      TOKEN_CHARGE,
-    );
+  ...[CRYPTO, CARD, undefined].flatMap((method) => [
+    {
+      state: 'past due',
+      status: PaymentStatus.PastDue,
+      target: `method ${String(method)}`,
+      method,
+      expected: { action: 'arrears', amount: ARREARS },
+    },
+    {
+      state: 'renewal failed',
+      status: PaymentStatus.RenewalFailed,
+      target: `method ${String(method)}`,
+      method,
+      expected: { action: 'arrears', amount: ARREARS },
+    },
+  ]),
+])('a $state sub changed to $target → $expected.action', (c) => {
+  const plan = planMethodChange(paymentWith(c.status), c.method);
 
-    expect(plan).toEqual({ action: 'checkout', amount, arrears });
+  expect(plan).toEqual(c.expected);
+});
+
+// ---- verifyChargeMinor: what a refunded verify charges ----
+
+const CONFIGURED_VERIFY = 100;
+
+it.each([
+  {
+    what: 'a card change charges the amount it was minted with, whatever the config says now',
+    session: { kind: CheckoutSessionKind.CardChange, amount: 200 },
+    expected: 200,
   },
-);
+  {
+    what: "a card check charges the configured verify, never the plan's price",
+    session: { kind: CheckoutSessionKind.Checkout, amount: 5000 },
+    expected: CONFIGURED_VERIFY,
+  },
+])('$what', ({ session, expected }) => {
+  expect(verifyChargeMinor(session, CONFIGURED_VERIFY)).toBe(expected);
+});
+
+// ---- isRetryable: which link already at a provider may be paid again ----
+
+const atProvider = (
+  method: PaymentMethod,
+  overrides: Partial<Parameters<typeof isRetryable>[0]> = {},
+) => ({
+  kind: CheckoutSessionKind.CardChange,
+  paymentId: 'sub_1' as string | null,
+  method,
+  ...overrides,
+});
+
+it.each([
+  ['owed link, card then card', atProvider(CARD), CARD, true],
+  ['owed link, card then crypto', atProvider(CARD), CRYPTO, false],
+  ['owed link, crypto then card', atProvider(CRYPTO), CARD, false],
+  ['owed link, crypto then crypto', atProvider(CRYPTO), CRYPTO, false],
+  [
+    'verify-charge link, card then crypto',
+    atProvider(CARD, { cardCheckMethod: 'charge_refund' }),
+    CRYPTO,
+    true,
+  ],
+  [
+    'plain checkout, card then crypto',
+    atProvider(CARD, { kind: CheckoutSessionKind.Checkout, paymentId: null }),
+    CRYPTO,
+    true,
+  ],
+] as const)('%s → payable again: %s', (_, session, method, expected) => {
+  expect(isRetryable(session, method)).toBe(expected);
+});
 
 // ---- isPageFlip: which /pay pick lands as the no-payment flip ----
 
@@ -242,7 +223,14 @@ const changeLink = (
   origin: CheckoutOrigin | null,
   method: PaymentMethod | null,
   kind = CheckoutSessionKind.CardChange,
-) => ({ kind, origin, method });
+) => ({ kind, origin, method, lockMethod: false });
+
+/** A verify-charge change link after a card attempt: the attempt left its method behind. */
+const triedCard = (lockMethod: boolean) => ({
+  ...changeLink('card_change', CARD),
+  cardCheckMethod: 'charge_refund' as const,
+  lockMethod,
+});
 
 it.each([
   {
@@ -266,6 +254,18 @@ it.each([
   {
     pick: 'crypto on a change link minted for card',
     session: changeLink('card_change', CARD),
+    method: CRYPTO,
+    expected: false,
+  },
+  {
+    pick: 'crypto after a declined card on a link the payer picks on',
+    session: triedCard(false),
+    method: CRYPTO,
+    expected: true,
+  },
+  {
+    pick: 'crypto on a link locked to card',
+    session: triedCard(true),
     method: CRYPTO,
     expected: false,
   },

@@ -1,5 +1,6 @@
 import type { SqlError } from '@effect/sql';
 import {
+  cardCheckMethodOf,
   type CheckoutChoice,
   type CheckoutCycleOption,
   type CheckoutOptionPublic,
@@ -418,17 +419,18 @@ export const redirectHostAllowed = (
   }
 };
 
+/** A payment that still owes for the current period (a card change collects it). */
+const owesMoney = (status: PaymentStatus): boolean =>
+  status === PaymentStatus.PastDue || status === PaymentStatus.RenewalFailed;
+
 /** How a method change lands. `flip` mutates the payment server-side (no payment);
- * `checkout` issues a pay/verify session for `amount` in the target method. `arrears` is
- * true only when that session collects what the subscription owes: the route mints it
- * with `origin='card_change_arrears'`, which alone lets its payment credit a period. */
+ * `arrears` issues a session that collects `amount`, what the subscription owes: the route
+ * mints it with `origin='card_change_arrears'`, which alone lets its payment credit a
+ * period; `verify_charge` issues one that charges a small amount billing refunds. */
 export type MethodChangePlan =
   | { readonly action: 'flip' }
-  | {
-      readonly action: 'checkout';
-      readonly amount: number;
-      readonly arrears: boolean;
-    };
+  | { readonly action: 'arrears'; readonly amount: number }
+  | { readonly action: 'verify_charge' };
 
 /**
  * The recurring payment a card/method change acts on, from a user's payments (newest
@@ -448,44 +450,78 @@ export const changeablePayment = (
  * verify (WhitePay minimum), so we just drop the card token and record crypto, and the
  * next renewal becomes a manual crypto prompt. Every other case issues a checkout in the
  * target method: an owed subscription (past_due/renewal_failed) pays its arrears and
- * revives in place; an up-to-date one runs a 0-amount card verify when enabled, else a
- * minimal tokenizing charge (`cardChangeChargeMinor`). Mirrors the card-change amount rule.
- * No target (`undefined`): the payer picks on the page, so it is always a checkout priced
- * like a card change; a Crypto pick there flips at `/pay` instead (`isPageFlip`).
+ * revives in place; an up-to-date one proves the new card with a verify charge that is
+ * refunded (a 0-amount verify is refused by many issuers, and WayForPay declines a
+ * one-cent charge as below its minimum). No target (`undefined`): the payer picks on the
+ * page, so it is always a checkout priced like a card change; a Crypto pick there flips at
+ * `/pay` instead (`isPageFlip`).
  */
 export const planMethodChange = (
   payment: Payment,
   targetMethod: number | undefined,
-  cardVerifyEnabled: boolean,
-  cardChangeChargeMinor: number,
 ): MethodChangePlan => {
-  const owed =
-    payment.status === PaymentStatus.PastDue ||
-    payment.status === PaymentStatus.RenewalFailed;
-  if (!owed && targetMethod === PaymentMethod.Crypto) {
-    return { action: 'flip' };
+  if (owesMoney(payment.status)) {
+    return { action: 'arrears', amount: payment.amount };
   }
-  const amount = owed
-    ? payment.amount
-    : cardVerifyEnabled
-      ? 0
-      : cardChangeChargeMinor;
-  return { action: 'checkout', amount, arrears: owed };
+  return targetMethod === PaymentMethod.Crypto
+    ? { action: 'flip' }
+    : { action: 'verify_charge' };
 };
+
+/** Whether a session is a card change proved by a verify charge billing refunds. */
+export const isVerifyChargeChange = (
+  session: Pick<CheckoutSession, 'kind' | 'cardCheckMethod'>,
+): boolean =>
+  session.kind === CheckoutSessionKind.CardChange &&
+  cardCheckMethodOf(session) === 'charge_refund';
+
+/**
+ * Whether a link already handed to a provider may be paid again with `method`. A change
+ * link that collects money is retried card to card only: WayForPay takes one payment per
+ * order reference, but nothing dedupes a slow card charge against a crypto order, or two
+ * crypto orders. A verify-charge link may switch: its card charge is always refunded, and
+ * crypto on it is a switch with no payment.
+ */
+export const isRetryable = (
+  session: Pick<
+    CheckoutSession,
+    'kind' | 'cardCheckMethod' | 'paymentId' | 'method'
+  >,
+  method: PaymentMethod,
+): boolean =>
+  session.paymentId === null ||
+  isVerifyChargeChange(session) ||
+  (session.method === PaymentMethod.Card && method === PaymentMethod.Card);
+
+/** What a `charge_refund` session charges: a card change carries it as its own amount; a
+ * card check's amount is the plan's price, so its verify charge is the configured one. */
+export const verifyChargeMinor = (
+  session: Pick<CheckoutSession, 'kind' | 'amount'>,
+  configuredMinor: number,
+): number =>
+  session.kind === CheckoutSessionKind.CardChange
+    ? session.amount
+    : configuredMinor;
 
 /**
  * Whether a `/pay` pick is the no-payment flip (docs/32 §7): Crypto picked on a change
  * link minted without a method for an up-to-date subscription (`origin='card_change'`).
+ * A card attempt leaves its method on the row, so a verify-charge link tells "minted
+ * without a method" by its lock instead: crypto stays a flip after a declined card.
  * An owed link (`card_change_arrears`) stays a crypto purchase of the arrears, and a link
- * minted with a method keeps paying through the provider whatever is picked.
+ * minted for a card never flips: it is locked to it.
  */
 export const isPageFlip = (
-  session: Pick<CheckoutSession, 'kind' | 'origin' | 'method'>,
+  session: Pick<
+    CheckoutSession,
+    'kind' | 'origin' | 'method' | 'cardCheckMethod' | 'lockMethod'
+  >,
   method: PaymentMethod,
 ): boolean =>
   session.kind === CheckoutSessionKind.CardChange &&
   session.origin === 'card_change' &&
-  session.method === null &&
+  (session.method === null ||
+    (isVerifyChargeChange(session) && !session.lockMethod)) &&
   method === PaymentMethod.Crypto;
 
 /**
@@ -741,10 +777,6 @@ const recToken = (payload: Record<string, unknown>): string | null =>
   typeof payload['recToken'] === 'string' && payload['recToken'].length > 0
     ? payload['recToken']
     : null;
-
-/** A payment that still owes for the current period (a card change collects it). */
-const owesMoney = (status: PaymentStatus): boolean =>
-  status === PaymentStatus.PastDue || status === PaymentStatus.RenewalFailed;
 
 /** A different charge already settled this session: write nothing, quarantine it. */
 const alreadyApplied = (subscriptionId: string | null): RefusedCharge => ({

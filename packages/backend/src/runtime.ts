@@ -1,4 +1,4 @@
-import { Layer, ManagedRuntime } from 'effect';
+import { Effect, Layer, ManagedRuntime } from 'effect';
 
 import type { AppConfig } from '@/config.js';
 import { SqlLive } from '@/infra/db.js';
@@ -12,6 +12,7 @@ import { AuthRepoLive } from '@/modules/auth/data-access.js';
 import { OutboxLive } from '@/modules/outbox/domain.js';
 import { makeCompositeMatcher } from '@/modules/charge/contracts.js';
 import { makeChargePipelineLayer } from '@/modules/charge/domain.js';
+import { makeCardChangeStep } from '@/modules/checkout/card-change.js';
 import { makeCardCheckStep } from '@/modules/checkout/card-check.js';
 import { makeCheckoutRepo } from '@/modules/checkout/data-access.js';
 import {
@@ -130,11 +131,18 @@ export const makeWorkerLayer = (config: AppConfig) => {
         makeCheckoutRepo(sql),
         ledgerApproval(sql),
       ),
-    // Ahead of both: a card-check session's charges are settled by its dispatch alone.
-    (sql) =>
-      makeCardCheckStep(sql, {
+    // Ahead of both: a verify's charges (a card check's, or a card change's refunded one)
+    // are settled by its own dispatch alone.
+    (sql) => {
+      const cardCheck = makeCardCheckStep(sql, {
         chargeRefundAmountMinor: config.wayforpay.cardCheckChargeAmountMinor,
-      }),
+      });
+      const cardChange = makeCardChangeStep(sql);
+      return (event, settle) =>
+        Effect.flatMap(cardCheck(event, settle), (settled) =>
+          settled ? Effect.succeed(true) : cardChange(event, settle),
+        );
+    },
   );
   const withQueue = Layer.provideMerge(QueueLive, withSinks);
   const withOutbox = Layer.provideMerge(OutboxLive, withQueue);

@@ -78,7 +78,7 @@ type RefundReply = 'refunded' | 'declined' | 'garbage';
 
 /** A local WayForPay `/api`: REFUND answers as told, CHECK_STATUS reports the order
  * still Approved; every body is recorded. */
-const w4pEndpoint = async (
+export const w4pEndpoint = async (
   reply: (ref: string) => RefundReply,
   orderStatus: () => string = () => 'Approved',
 ) => {
@@ -154,7 +154,7 @@ const registerWithRefund = Effect.gen(function* () {
 });
 
 /** A card-check app and one worker, both on the local WayForPay endpoint. */
-const withChargeRefund = async (
+export const withChargeRefund = async (
   http: Http,
   endpoint: Endpoint,
   body: (on: Http, run: OnWorker) => Promise<void>,
@@ -173,7 +173,7 @@ const withChargeRefund = async (
 };
 
 /** The signed serviceUrl callback of the 1 USD verify charge (Approved by default). */
-const chargeCallback = async (
+export const chargeCallback = async (
   http: Http,
   ref: string,
   over: Record<string, string> = {},
@@ -198,7 +198,7 @@ const chargeCallback = async (
 };
 
 /** The poller's journal copy of an order, as the poller maps it. */
-const pollerRow = (run: OnWorker, row: Record<string, string>) => {
+export const pollerRow = (run: OnWorker, row: Record<string, string>) => {
   const charge = mapTransaction(row);
   assert.ok(charge !== null, 'the journal row maps to a charge');
   return run(
@@ -206,19 +206,19 @@ const pollerRow = (run: OnWorker, row: Record<string, string>) => {
   );
 };
 
-const refundTasks = (http: Http, ref: string) =>
+export const refundTasks = (http: Http, ref: string) =>
   scalar(
     http,
     `SELECT count(*) FROM messages WHERE "messageType" = '${CARD_CHECK_REFUND}' AND "idemKey" = 'card_check_refund:${ref}'`,
   );
 
-const refundState = (http: Http, id: string) =>
+export const refundState = (http: Http, id: string) =>
   scalar(
     http,
     `SELECT coalesce("verifyRefundState", '') || '|' || ("verifyRefundedAt" IS NOT NULL) FROM checkout_sessions WHERE id = '${id}'`,
   );
 
-const eventNames = (http: Http, contact: string) =>
+export const eventNames = (http: Http, contact: string) =>
   eventsOf(http, contact).then((e) => e.replace(/:[^,]+/g, ''));
 
 const createId = async (http: Http, body: Json, what: string) =>

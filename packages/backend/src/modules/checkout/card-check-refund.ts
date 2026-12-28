@@ -128,7 +128,8 @@ export const cardCheckRefundFailed = (
   occurredAt: at,
   correlationId: refundTaskKey(task.orderReference),
   externalUserId: session.externalUserId,
-  aggregateId: session.id,
+  // A card change's refund is its subscription's; a card check may have none yet.
+  aggregateId: session.paymentId ?? session.id,
   payload: {
     orderReference: task.orderReference,
     amount: task.amount,

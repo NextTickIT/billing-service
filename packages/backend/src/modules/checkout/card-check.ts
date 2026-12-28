@@ -439,7 +439,10 @@ export const refundTaskOf = (
  * flips to `pending` and the task is enqueued, once. A duplicate copy (callback + poller)
  * finds the state already set; the queue key backs that up.
  */
-const oweRefund = (sql: SqlClient.SqlClient, task: CardCheckRefundTask) =>
+export const oweRefund = (
+  sql: SqlClient.SqlClient,
+  task: CardCheckRefundTask,
+) =>
   Effect.gen(function* () {
     if (!(yield* markVerifyRefundOwed(sql)(task.checkoutSessionId))) return;
     yield* enqueue(sql)({
@@ -452,7 +455,7 @@ const oweRefund = (sql: SqlClient.SqlClient, task: CardCheckRefundTask) =>
 /** The provider's refund row of a verify charge: settle the refund if the row says the
  * money went back and it is not settled yet; otherwise only log. Never a
  * `payment_refunded`, a quarantine or an anomaly: the verify charge was never a payment. */
-const observeRefund = (
+export const observeRefund = (
   sql: SqlClient.SqlClient,
   event: Charge,
   session: CheckoutSession,

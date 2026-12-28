@@ -47,8 +47,8 @@ import {
  * HTTP e2e for card-check checkouts (plan wfp-migration-card-check §1, §6): admission,
  * the create echo and identity, the public read, the verify form, activation through the
  * real callback route and queue, the close endpoint, and the handover defer on the shared
- * service token, next to the operator defer it shares a route with. Plus the regressions
- * the plan names for the full-price and card-change paths.
+ * service token, next to the operator defer it shares a route with. Plus the regression
+ * the plan names for the full-price path (a card change has its own suite).
  */
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -188,7 +188,7 @@ const readPayActivate = async (http: Http, id: string) => {
   assert.deepEqual(
     [fields['amount'], fields['currency'], fields['paymentSystem']],
     [0, 'UAH', 'lookupCard'],
-    'the verify form, although W4P_CARD_VERIFY_ENABLED is off',
+    'the verify form, never a priced Purchase',
   );
   await verifyCallback(http, id);
   assert.equal(await paymentsOf(http, 'sp:cch-a'), '1', 'activated');
@@ -735,7 +735,7 @@ const ledgerScenario: Scenario = {
 };
 
 // ---------------------------------------------------------------------------------
-// regressions: the full-price and card-change paths
+// regression: the full-price path
 // ---------------------------------------------------------------------------------
 
 const fullPriceMigration: Scenario = {
@@ -772,102 +772,6 @@ const fullPriceMigration: Scenario = {
   },
 };
 
-const seedCardSub = (contact: string) =>
-  onDb(
-    Effect.flatMap(SqlClient.SqlClient, (sql) =>
-      makePaymentRepo(sql).insert({
-        externalUserId: contact,
-        ...PLAN,
-        method: PaymentMethod.Card,
-        status: PaymentStatus.Active,
-        recurring: true,
-        currentPeriodStart: new Date(Date.now() - DAY),
-        currentPeriodEnd: new Date(Date.now() + 20 * DAY),
-        nextPaymentDate: new Date(Date.now() + 20 * DAY),
-        recurringTokenRef: 'tok_old',
-        firstFailureAt: null,
-        retryAttempt: 0,
-      }),
-    ),
-  );
-
-const cardChange = async (http: Http, contact: string): Promise<string> =>
-  sessionIdOf(
-    await postJson(
-      `${http.baseUrl}/api/payment/card-change`,
-      { externalUserId: contact },
-      bearer(http.secret),
-    ),
-    `card change ${contact}`,
-  );
-
-const datesOf = (http: Http, id: string) =>
-  scalar(
-    http,
-    `SELECT "currentPeriodEnd" || '|' || "nextPaymentDate" FROM payments WHERE id = '${id}'`,
-  );
-
-const cardChangeVerifyOff: Scenario = {
-  name: 'regression (HTTP): card change with verify off is a Purchase; the token is rewritten, card_change_succeeded, dates unchanged',
-  run: async ({ baseUrl, query }) => {
-    const http = await httpContext(baseUrl, query, 'cch-change');
-    const sub = await seedCardSub('sp:cch-change');
-    const dates = await datesOf(http, sub.id);
-    const id = await cardChange(http, 'sp:cch-change');
-    const paid = await pay(http, id, PaymentMethod.Card);
-    assert.equal(
-      (paid.body['fields'] as Json)['paymentSystem'],
-      undefined,
-      'a Purchase, not a verify',
-    );
-    await w4pCallback(http, 'Approved', { ref: id, amount: 0 });
-    assert.equal(
-      await scalar(
-        http,
-        `SELECT "recurringTokenRef" FROM payments WHERE id = '${sub.id}'`,
-      ),
-      'tok_w4p',
-      'the token is rewritten',
-    );
-    assert.equal(await datesOf(http, sub.id), dates, 'dates unchanged');
-    assert.equal(
-      (await eventsOf(http, 'sp:cch-change')).replace(/:[^,]+/g, ''),
-      'card_change_succeeded',
-      'card_change_succeeded only',
-    );
-  },
-};
-
-const cardChangeVerifyOn: Scenario = {
-  name: 'regression (HTTP): card change with verify on hands out the verify form; its matcher is unchanged',
-  run: async ({ baseUrl, query }) => {
-    const http = await httpContext(baseUrl, query, 'cch-change-on');
-    const sub = await seedCardSub('sp:cch-change-on');
-    await withCardCheckApp(
-      http,
-      async (on) => {
-        const id = await cardChange(on, 'sp:cch-change-on');
-        const paid = await pay(on, id, PaymentMethod.Card);
-        assert.equal(
-          (paid.body['fields'] as Json)['paymentSystem'],
-          'lookupCard',
-          'the verify form',
-        );
-        await w4pCallback(on, 'Approved', { ref: id, amount: 0 });
-        assert.equal(
-          await scalar(
-            on,
-            `SELECT "recurringTokenRef" FROM payments WHERE id = '${sub.id}'`,
-          ),
-          'tok_w4p',
-          'the card-change matcher still settles it',
-        );
-      },
-      { W4P_CARD_VERIFY_ENABLED: 'true' },
-    );
-  },
-};
-
 export const cardCheckHttpScenarios: readonly Scenario[] = [
   createAndActivate,
   closeScenario,
@@ -875,6 +779,4 @@ export const cardCheckHttpScenarios: readonly Scenario[] = [
   operatorThenHandover,
   ledgerScenario,
   fullPriceMigration,
-  cardChangeVerifyOff,
-  cardChangeVerifyOn,
 ];

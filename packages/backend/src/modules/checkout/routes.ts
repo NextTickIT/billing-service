@@ -12,6 +12,7 @@ import {
   CheckoutSessionPublic,
   CheckoutSessionStatus,
   CreateCheckoutSession,
+  Currency,
   echoedCardCheckMethod,
   firstChargeOf,
   MethodChangeRequest,
@@ -67,7 +68,9 @@ import {
   cyclesPayableBy,
   defaultOptionIndex,
   isPageFlip,
+  isRetryable,
   isSwitchShaped,
+  isVerifyChargeChange,
   type MethodChangePlan,
   type PickedOption,
   pickCycles,
@@ -79,6 +82,7 @@ import {
   redirectHostAllowed,
   samePick,
   subscriptionTermsSession,
+  verifyChargeMinor,
 } from '@/modules/checkout/domain.js';
 import type { MethodChangeNotify } from '@/modules/payment/contracts.js';
 import { makePaymentRepo } from '@/modules/payment/data-access.js';
@@ -436,7 +440,12 @@ const switchedOf = (
   Effect.gen(function* () {
     if (
       !isSwitchShaped(session) ||
-      !(yield* completedWithoutProvider(sql)(session.id))
+      // A verify-charge link never pays in crypto, so ending on it is always the switch,
+      // even after a card attempt sent it to the provider.
+      !(
+        isVerifyChargeChange(session) ||
+        (yield* completedWithoutProvider(sql)(session.id))
+      )
     ) {
       return null;
     }
@@ -465,6 +474,12 @@ const switchViewOf = (
       switched,
     }),
   );
+
+/** The refunded verify charge the page announces; absent on any other session. */
+const verifyChargeView = (session: CheckoutSession, configuredMinor: number) =>
+  cardCheckMethodOf(session) === 'charge_refund'
+    ? { cardCheckChargeAmount: verifyChargeMinor(session, configuredMinor) }
+    : {};
 
 const getSession = (_input: unknown, request: FastifyRequest) =>
   Effect.gen(function* () {
@@ -514,12 +529,10 @@ const getSession = (_input: unknown, request: FastifyRequest) =>
       payableUntil,
       firstCharge: firstChargeOf(found.value),
       ...echoedCardCheckMethod(found.value),
-      ...(cardCheckMethodOf(found.value) === 'charge_refund'
-        ? {
-            cardCheckChargeAmount:
-              request.server.appConfig.wayforpay.cardCheckChargeAmountMinor,
-          }
-        : {}),
+      ...verifyChargeView(
+        found.value,
+        request.server.appConfig.wayforpay.cardCheckChargeAmountMinor,
+      ),
       closedReason: closedReason ?? null,
       methodLocked: prolong || lockMethod,
       prolong,
@@ -528,12 +541,11 @@ const getSession = (_input: unknown, request: FastifyRequest) =>
     };
   });
 
-/** Card (WayForPay): a card-check session always verifies the card — by the 0 UAH Card
- * Verify (buildVerify), or for `charge_refund` by a small USD Purchase that billing refunds
- * (buildVerifyCharge); neither charges the plan, whatever the verify flag says. A 0-amount
- * card change verifies when verify is enabled; otherwise a signed Purchase form the
- * browser POSTs to the provider. `session` is the provider order (`orderFor`): its id is
- * the order reference. */
+/** Card (WayForPay): a `charge_refund` session (a card check, or an up-to-date sub's card
+ * change) proves the card by a small USD Purchase that billing refunds (buildVerifyCharge);
+ * any other card check by the 0 UAH Card Verify (buildVerify). Neither charges the plan.
+ * Everything else is a signed Purchase form the browser POSTs to the provider. `session`
+ * is the provider order (`orderFor`): its id is the order reference. */
 const payCard = (
   session: CheckoutSession,
   request: FastifyRequest,
@@ -541,21 +553,15 @@ const payCard = (
   Effect.gen(function* () {
     const config = request.server.appConfig.wayforpay;
     const orderDate = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-    if (session.firstCharge === 'card_check') {
-      return cardCheckMethodOf(session) === 'charge_refund'
-        ? buildVerifyCharge(
-            config,
-            session,
-            orderDate,
-            config.cardCheckChargeAmountMinor,
-          )
-        : buildVerify(config, session);
+    if (cardCheckMethodOf(session) === 'charge_refund') {
+      return buildVerifyCharge(
+        config,
+        session,
+        orderDate,
+        verifyChargeMinor(session, config.cardCheckChargeAmountMinor),
+      );
     }
-    if (
-      session.kind === CheckoutSessionKind.CardChange &&
-      session.amount === 0 &&
-      config.cardVerifyEnabled
-    ) {
+    if (session.firstCharge === 'card_check') {
       return buildVerify(config, session);
     }
     return buildPurchase(config, session, orderDate);
@@ -1051,10 +1057,9 @@ export const resolvePayableSessionId = (
       // out for the rest of the TTL — 24 hours now that the TTL is a day. Release it and
       // let the normal claim re-hand the SAME orderReference: one order, not two, so
       // this cannot produce the double capture that re-issuing a Pending row would.
-      // `paymentId` non-null means a card-change session, which its own endpoint owns.
       if (
         session.status === CheckoutSessionStatus.Pending &&
-        session.paymentId === null
+        isRetryable(session, method)
       ) {
         yield* repo.releasePending(id);
       }
@@ -1301,22 +1306,21 @@ const callback = (body: unknown, request: FastifyRequest) => {
 type ChangeOrigin = 'card_change' | 'card_change_arrears';
 
 /** What a change session charges, and whether paying it settles arrears. */
-interface ChangeCharge {
-  readonly amount: number;
-  readonly origin: ChangeOrigin;
-}
+type ChangeCharge = Pick<
+  NewCheckoutSession,
+  'amount' | 'currency' | 'cardCheckMethod' | 'lockMethod'
+> & { readonly origin: ChangeOrigin };
 
 const changeSession = (
   payment: Payment,
   targetMethod: number | undefined,
-  { amount, origin }: ChangeCharge,
+  charge: ChangeCharge,
   id: string,
   expiresAt: Date,
 ): NewCheckoutSession => ({
   id,
   externalUserId: payment.externalUserId,
-  amount,
-  currency: payment.currency,
+  ...charge,
   period: payment.period,
   method: targetMethod,
   // Server-initiated re-tokenization, not a purchase form: the email sink resolves the
@@ -1332,7 +1336,6 @@ const changeSession = (
   promo: null,
   renewal: null,
   options: null,
-  origin,
   renewalOf: null,
   // A method change re-tokenizes an existing payment rather than declaring a purchase, so
   // it supplies none and the payment keeps whatever it already carries.
@@ -1340,17 +1343,33 @@ const changeSession = (
   // It credits the existing payment, never creates one, and is minted on request.
   startsAt: null,
   payableUntil: null,
-  lockMethod: false,
   idempotencyKey: null,
   expiresAt,
 });
 
-/** The change-session origin for a checkout plan: arrears only on the owed branch; a
- * token charge or a 0-amount verify credits no time. */
-const changeOriginOf = (plan: MethodChangePlan): ChangeOrigin =>
-  plan.action === 'checkout' && plan.arrears
-    ? 'card_change_arrears'
-    : 'card_change';
+/** What the session of a checkout plan charges. A verify charge is USD whatever the
+ * subscription bills in, credits no time, and exists only for a card: a link minted for
+ * one is locked to it, so a crypto order for the verify charge can never be made. */
+const changeChargeOf = (
+  plan: Exclude<MethodChangePlan, { readonly action: 'flip' }>,
+  payment: Payment,
+  targetMethod: number | undefined,
+  verifyMinor: number,
+): ChangeCharge =>
+  plan.action === 'arrears'
+    ? {
+        amount: plan.amount,
+        currency: payment.currency,
+        origin: 'card_change_arrears',
+        lockMethod: false,
+      }
+    : {
+        amount: verifyMinor,
+        currency: Currency.USD,
+        origin: 'card_change',
+        cardCheckMethod: 'charge_refund',
+        lockMethod: targetMethod !== undefined,
+      };
 
 /** The user's recurring payment a card/method change acts on ({@link changeablePayment}),
  * or a 409 when there is none that is not cancelled — start a fresh checkout. */
@@ -1376,7 +1395,7 @@ const openChangeSession = (
   sql: SqlClient.SqlClient,
   payment: Payment,
   targetMethod: number | undefined,
-  charge: ChangeCharge,
+  plan: Exclude<MethodChangePlan, { readonly action: 'flip' }>,
   request: FastifyRequest,
 ) =>
   Effect.gen(function* () {
@@ -1384,6 +1403,12 @@ const openChangeSession = (
     const nowMillis = yield* Clock.currentTimeMillis;
     const id = `chk_${randomUUID()}`;
     const expiresAt = new Date(nowMillis + config.sessionTtlSeconds * 1000);
+    const charge = changeChargeOf(
+      plan,
+      payment,
+      targetMethod,
+      config.cardCheckChargeAmountMinor,
+    );
     yield* makeCheckoutRepo(sql).insert(
       changeSession(payment, targetMethod, charge, id, expiresAt),
     );
@@ -1392,31 +1417,24 @@ const openChangeSession = (
 
 /**
  * SendPulse-initiated card change (docs/23): re-tokenize the user's recurring CARD. A
- * cancelled payment (or none) is refused (409 — start a fresh checkout); a current one runs
- * a 0-amount Card Verify when enabled, else a minimal tokenizing Purchase
- * (`cardChangeChargeMinor`); a past_due/renewal_failed one pays the owed amount (revives in
- * place). The card-only special case of `methodChange` below (kept for its callers).
+ * cancelled payment (or none) is refused (409 — start a fresh checkout); a current one
+ * proves the new card with a small charge that is refunded; a past_due/renewal_failed one
+ * pays the owed amount (revives in place). The card-only special case of `methodChange`
+ * below (kept for its callers).
  */
 const cardChange = (input: CardChangeRequest, request: FastifyRequest) =>
   Effect.gen(function* () {
     yield* serviceActor(request);
-    const config = request.server.appConfig.wayforpay;
     const sql = yield* SqlClient.SqlClient;
     const payment = yield* resolveChangeable(sql, input.externalUserId);
-    const plan = planMethodChange(
-      payment,
-      PaymentMethod.Card,
-      config.cardVerifyEnabled,
-      config.cardChangeChargeMinor,
-    );
-    // A card change is never the no-payment flip (that path is crypto-only), so `plan` is
-    // always a checkout; the fallback keeps the type total.
-    const amount = plan.action === 'checkout' ? plan.amount : payment.amount;
+    const plan = planMethodChange(payment, PaymentMethod.Card);
     return yield* openChangeSession(
       sql,
       payment,
       PaymentMethod.Card,
-      { amount, origin: changeOriginOf(plan) },
+      // A card change is never the no-payment flip (that path is crypto-only); the
+      // fallback keeps the type total.
+      plan.action === 'flip' ? { action: 'verify_charge' } : plan,
       request,
     );
   });
@@ -1436,15 +1454,9 @@ const cardChange = (input: CardChangeRequest, request: FastifyRequest) =>
 const methodChange = (input: MethodChangeRequest, request: FastifyRequest) =>
   Effect.gen(function* () {
     yield* serviceActor(request);
-    const config = request.server.appConfig.wayforpay;
     const sql = yield* SqlClient.SqlClient;
     const payment = yield* resolveChangeable(sql, input.externalUserId);
-    const plan = planMethodChange(
-      payment,
-      input.method,
-      config.cardVerifyEnabled,
-      config.cardChangeChargeMinor,
-    );
+    const plan = planMethodChange(payment, input.method);
     if (plan.action === 'flip') {
       // A retry of this request holds no session, so it dedupes on the paid-through end,
       // which the flip does not move: one notification per period from this path.
@@ -1460,7 +1472,7 @@ const methodChange = (input: MethodChangeRequest, request: FastifyRequest) =>
       sql,
       payment,
       input.method,
-      { amount: plan.amount, origin: changeOriginOf(plan) },
+      plan,
       request,
     );
     return { kind: 'checkout', ...session } as const;

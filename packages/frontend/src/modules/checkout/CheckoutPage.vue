@@ -36,19 +36,6 @@ const pick = useMethodPick();
 // the option after the session id (`chk_<uuid>_c3`); the page is the session's.
 const id = sessionIdOfRef(route.params['id'] as string);
 
-// A 0-amount card change is a WayForPay Card Verify: the cardholder enters the new
-// card in the provider's hosted widget, not our page. It hands off the SAME way as a
-// normal Purchase — we fetch a signed form (POST /pay) and the browser posts it
-// directly to WayForPay — the only difference being that a verify needs no button, so
-// we auto-start the handoff the moment the session loads. A change link minted without a
-// method is the exception: the payer picks card (this verify) or crypto first (docs/32 §7).
-const isVerify = computed(
-  () =>
-    store.session?.kind === CheckoutSessionKind.CardChange &&
-    store.session.amount === 0 &&
-    store.session.method !== null,
-);
-
 // The pick took effect with no payment (crypto on an up-to-date change link): nothing to
 // hand off, the page says what changed.
 const applied = computed(() => store.instruction?.kind === 'applied');
@@ -56,13 +43,6 @@ const applied = computed(() => store.instruction?.kind === 'applied');
 // The same switch seen on a later visit to the used-up link, which must not read as a
 // payment; it also carries the renewal the payer can still pay, when one is waiting.
 const switched = computed(() => store.session?.switched ?? null);
-
-const isPayable = computed(
-  () =>
-    store.session?.status !== CheckoutSessionStatus.Completed &&
-    store.session?.status !== CheckoutSessionStatus.Expired &&
-    store.session?.status !== CheckoutSessionStatus.Closed,
-);
 
 // A card check charges no plan money now: `lookup` charges nothing, `charge_refund` a
 // small verify charge that is refunded at once (the copy says which). The first charge
@@ -76,6 +56,14 @@ const cardCheck = computed(() =>
         verify: store.session.cardCheckChargeAmount,
       }
     : null,
+);
+
+// The new card of an up-to-date subscription is proved by a small charge that comes back:
+// the page says so, or the amount would read as a payment for the subscription.
+const changeVerify = computed(() =>
+  store.session?.kind === CheckoutSessionKind.CardChange
+    ? store.session.cardCheckChargeAmount
+    : undefined,
 );
 
 // The offer's `payableUntil` has passed: the server refuses Pay (410), so the page says
@@ -104,17 +92,6 @@ const cryptoOffered = computed(
 onMounted(() => {
   void store.load(id);
 });
-
-watch(
-  () => store.session,
-  () => {
-    if (isVerify.value && isPayable.value) {
-      // Fetch the verify form via POST /pay; the `watch(() => store.instruction)`
-      // below submits it to WayForPay, exactly like a user-clicked Purchase.
-      void store.pay(id);
-    }
-  },
-);
 
 function submitW4PForm(action: string, fields: Record<string, unknown>): void {
   const form = document.createElement('form');
@@ -394,10 +371,6 @@ const legalLinks = [
           }}
         </div>
 
-        <div v-else-if="isVerify" class="checkout__msg">
-          {{ t('checkout.redirecting') }}
-        </div>
-
         <div v-else class="checkout__content">
           <p class="checkout__kind">
             {{
@@ -507,6 +480,16 @@ const legalLinks = [
                     ),
                     date: formatDate(cardCheck.date, locale),
                   })
+            }}
+          </p>
+          <p
+            v-else-if="changeVerify !== undefined && !confirmsSwitch"
+            class="checkout__renewal"
+          >
+            {{
+              t('checkout.cardChangeCharge', {
+                verify: formatPrice(changeVerify, Currency.USD),
+              })
             }}
           </p>
           <p v-else-if="startsLater" class="checkout__renewal">
