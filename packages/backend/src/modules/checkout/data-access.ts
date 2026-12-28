@@ -8,7 +8,7 @@ import {
   CheckoutSessionStatus,
   firstChargeOf,
   type NewCheckoutSession,
-  type PaymentMethod,
+  PaymentMethod,
   PaymentStatus,
 } from '@billing-service/shared';
 import { Effect, Option } from 'effect';
@@ -243,6 +243,11 @@ const reissueLapsed =
     );
   };
 
+/**
+ * Take an open link for one payment attempt. The last condition is `isRetryable` held
+ * atomically: a retry passes through `Created`, and in that instant a crypto pick must not
+ * take a change link whose card charge may still land, or the arrears are paid twice.
+ */
 const claimForPayment =
   (sql: SqlClient.SqlClient) => (id: string, method: number, at: Date) =>
     sql<{ readonly id: string }>`
@@ -253,6 +258,11 @@ const claimForPayment =
       WHERE id = ${id} AND status = ${CheckoutSessionStatus.Created}
         AND ((origin IS DISTINCT FROM 'prolong' AND NOT "lockMethod")
           OR method = ${method})
+        AND NOT ("paymentId" IS NOT NULL
+          AND "firstSentToProviderAt" IS NOT NULL
+          AND "cardCheckMethod" <> 'charge_refund'
+          AND method = ${PaymentMethod.Card}
+          AND ${method}::int <> ${PaymentMethod.Card})
       RETURNING id
     `.pipe(Effect.map((rows) => rows.length > 0));
 
@@ -262,7 +272,8 @@ const claimAsApplied =
       UPDATE checkout_sessions
       SET method = ${method}, status = ${CheckoutSessionStatus.Completed}
       WHERE id = ${id} AND status = ${CheckoutSessionStatus.Created}
-        AND method IS NULL
+        AND (method IS NULL
+          OR ("cardCheckMethod" = 'charge_refund' AND NOT "lockMethod"))
       RETURNING id
     `.pipe(Effect.map((rows) => rows.length > 0));
 

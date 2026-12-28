@@ -931,11 +931,8 @@ it.effect(
 
 it('cardChangeSucceeded/Failed carry the method and decline reason', () => {
   const ok = cardChangeSucceeded(decodedCharge('cc4'), {
-    matched: true,
-    kind: 'card_change',
     subscriptionId: 'pay_2',
     externalUserId: 'sp:cc',
-    period: 'P1M',
     method: 1,
   });
   expect(ok.name).toBe('card_change_succeeded');
@@ -949,11 +946,8 @@ it('cardChangeSucceeded/Failed carry the method and decline reason', () => {
       payload: { reason: 'Declined' },
     },
     {
-      matched: true,
-      kind: 'card_change',
       subscriptionId: 'pay_2',
       externalUserId: 'sp:cc',
-      period: 'P1M',
       method: 1,
     },
   );

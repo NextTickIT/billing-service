@@ -13,6 +13,7 @@ import { campaignScenarios } from './campaign.e2e.js';
 import { cardCheckRaceScenarios } from './card-check-races.e2e.js';
 import { cardCheckSchedulerScenarios } from './card-check-scheduler.e2e.js';
 import { cardCheckHttpScenarios } from './card-check.e2e.js';
+import { cardChangeScenarios } from './card-change.e2e.js';
 import { cardCheckChargeScenarios } from './card-check-charge.e2e.js';
 import { methodChangeScenarios } from './method-change.e2e.js';
 import { migrationScenarios } from './migration.e2e.js';
@@ -440,6 +441,7 @@ export const edgeScenarios: readonly Scenario[] = [
   ...cardCheckRaceScenarios,
   ...cardCheckSchedulerScenarios,
   ...cardCheckChargeScenarios,
+  ...cardChangeScenarios,
   ...bonusDeferScenarios,
   ...campaignScenarios,
   ...methodChangeScenarios,

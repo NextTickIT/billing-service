@@ -49,7 +49,7 @@ Previous-method agnostic — branches only on `owed` × target:
 
 | target | owed (past_due / renewal_failed) | not owed (active) |
 |--------|----------------------------------|-------------------|
-| Card   | checkout, amount = arrears       | checkout, amount = 0 verify (or `cardChangeChargeMinor` if verify off) |
+| Card   | checkout, amount = arrears       | checkout, 1 USD verify charge, refunded (docs/36) |
 | Crypto | checkout, amount = arrears       | **flip** (no payment) |
 
 An owed change bills the actual arrears and revives the sub in place. Crypto has a
@@ -82,9 +82,9 @@ retry within the period dedupes to one notification; the page flip keys on its s
 Fired ONLY on the no-payment flip (there is no charge to carry the signal). The paid
 paths already emit `card_change_succeeded` (always) and `recurring_payment_succeeded`
 (whenever the charge moved money). That success carries `creditsPeriod: true` only when
-the change credited a period (arrears collected); a charge that only re-tokenized the card
-(the minimal tokenizing charge with verify off, or a priced change on a payment that owed
-nothing) carries `creditsPeriod: false`, null `periodStart`/`periodEnd` and the unchanged
+the change credited a period (arrears collected). The refunded verify charge of an
+up-to-date sub is no payment and emits no such event (docs/36). A priced change on a
+payment that owed nothing carries `creditsPeriod: false`, null `periodStart`/`periodEnd` and the unchanged
 `nextPaymentDate` (docs/07). Wired like `payment_deferred`: `PAYMENT_METHOD_CHANGE` message →
 `methodChangeNotify` → `method_changed` DomainEvent (payload `{ method }`).
 
@@ -110,9 +110,9 @@ terminal for the create-or-extend path.
 
 ## 6. Deferred / not in scope
 
-- Locking the method on a change session's checkout page (the picker still offers
-  both methods; correctness comes from recording what was actually paid). A Crypto pick
-  on a change link minted WITH a method is still a crypto purchase, never the page flip.
+- Locking the method on an owed change session's checkout page (the picker still offers
+  both methods; correctness comes from recording what was actually paid). An up-to-date
+  link minted for a card is locked to it (docs/36).
 - Folding `/card-change` into `/method-change` (kept for backward-compat).
 - A route-level test of the `method: 1` flip's enqueued payload. It shares
   `flipToCrypto` with the page flip, which `test/e2e/method-change.e2e.ts` covers (§7).
@@ -122,16 +122,16 @@ terminal for the create-or-extend path.
 The bot may send only the contact: `{ "externalUserId": "1001" }` (no `method`). The
 answer is then always `{ "kind": "checkout", "sessionId", "checkoutUrl", "expiresAt" }`:
 a `CardChange` session with `method = null` (nothing preselected, `lockMethod = false`),
-priced by `planMethodChange(payment, undefined, …)`:
+priced by `planMethodChange(payment, undefined)`:
 
 | sub state | amount | origin | page | Card pick | Crypto pick |
 |-----------|--------|--------|------|-----------|-------------|
 | owed (past_due / renewal_failed) | arrears | `card_change_arrears` | picker | Purchase of the arrears | WhitePay order for the arrears |
-| active | 0 (verify on) or `cardChangeChargeMinor` | `card_change` | picker (no auto-verify) | verify / tokenizing Purchase | **flip**, no payment |
+| active | 1 USD, refunded (docs/36) | `card_change` | picker | verify charge | **flip**, no payment, also after a declined card |
 
 Paid picks land through the existing applier (§4.2), which records the method actually
-paid. The page auto-starts the verify only for a 0-amount change session that carries a
-method, so a session minted WITH a method behaves exactly as before.
+paid; the verify charge lands through its own step (docs/36). The page never starts a
+payment by itself: the payer reads what is charged and refunded, then presses Pay.
 
 **The page flip** (`isPageFlip`: `CardChange` + origin `card_change` + stored method null +
 Crypto picked). `POST /api/checkout-sessions/:id/pay` then, in ONE transaction:

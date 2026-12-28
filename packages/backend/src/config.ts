@@ -61,15 +61,9 @@ export interface WayForPayConfig {
   /** Migration poller (docs/15): off until production credentials are provisioned. */
   readonly pollerEnabled: boolean;
   /**
-   * Standalone Card Verify (wiki 852189, docs/23/24): the 0-amount tokenization
-   * used by a proactive card change. Off until the specific method is confirmed
-   * enabled on the merchant account (recToken issuance itself is already live).
-   */
-  readonly cardVerifyEnabled: boolean;
-  /**
    * Admission of `firstCharge: 'card_check'` checkouts (`W4P_CARD_CHECK_ENABLED`). Gates
    * the create only: a session already issued keeps its mode, and its `/pay` hands out the
-   * verify form whatever this or `cardVerifyEnabled` says. Off: such a create is a 422.
+   * verify form whatever this says. Off: such a create is a 422.
    */
   readonly cardCheckEnabled: boolean;
   /**
@@ -79,19 +73,13 @@ export interface WayForPayConfig {
    */
   readonly cardCheckChargeRefundEnabled: boolean;
   /**
-   * What a `charge_refund` card check charges (and refunds), in USD minor units
-   * (`W4P_CARD_CHECK_CHARGE_AMOUNT_MINOR`, default 100 = 1 USD). The settlement reads the
-   * same value to recognise the verify charge, so change it only while no such check is
-   * open: a charge at the old amount is an anomaly (still refunded).
+   * What a `charge_refund` card check, and the card change of an up-to-date subscription,
+   * charge (and refund), in USD minor units (`W4P_CARD_CHECK_CHARGE_AMOUNT_MINOR`, default
+   * 100 = 1 USD). A card check's settlement reads the same value to recognise the verify
+   * charge, so change it only while no such check is open: a charge at the old amount is an
+   * anomaly (still refunded). A card change keeps the amount on its session.
    */
   readonly cardCheckChargeAmountMinor: number;
-  /**
-   * Fallback for an ACTIVE card change when `cardVerifyEnabled` is false: re-tokenize
-   * via a minimal tokenizing Purchase of this many MINOR units instead of a 0-amount
-   * Card Verify. 0 attempts a free charge; 1 = 0.01 UAH. The card-change applier
-   * rewrites the token WITHOUT advancing the period (an active payment is not owing).
-   */
-  readonly cardChangeChargeMinor: number;
   readonly pollIntervalSeconds: number;
   readonly windowOverlapSeconds: number;
   readonly maxWindowSeconds: number;
@@ -399,16 +387,12 @@ const loadWayForPayConfig = (): WayForPayConfig => ({
     'https://api.wayforpay.com/regularApi',
   merchantDomainName: process.env['W4P_DOMAIN_NAME'] ?? '',
   rateLimitRps: positiveNumber(process.env['W4P_RATE_LIMIT_RPS'], 2),
-  cardVerifyEnabled: process.env['W4P_CARD_VERIFY_ENABLED'] === 'true',
   cardCheckEnabled: process.env['W4P_CARD_CHECK_ENABLED'] === 'true',
   cardCheckChargeRefundEnabled:
     process.env['W4P_CARD_CHECK_CHARGE_REFUND_ENABLED'] === 'true',
   cardCheckChargeAmountMinor: positiveMinor(
     process.env['W4P_CARD_CHECK_CHARGE_AMOUNT_MINOR'],
     100,
-  ),
-  cardChangeChargeMinor: Number(
-    process.env['W4P_CARD_CHANGE_CHARGE_MINOR'] ?? '0',
   ),
   ...loadW4pPollerConfig(),
   ...loadW4pCheckoutConfig(),

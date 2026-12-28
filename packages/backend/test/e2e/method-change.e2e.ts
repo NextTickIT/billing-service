@@ -40,14 +40,14 @@ import {
 /**
  * HTTP e2e for the method-less `/api/payment/method-change` (docs/32 §7): the bot sends
  * only the contact, the payer picks card or crypto on the hosted page. Crypto on an
- * up-to-date sub flips with no payment; card runs the verify; an owed link stays a
+ * up-to-date sub flips with no payment; card runs a refunded verify charge; an owed link stays a
  * purchase of the arrears in either method.
  */
 
 const END = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000);
 const DUE = new Date(Date.now() - 60 * 60 * 1000);
 const ARREARS = 30000;
-const VERIFY_ON = { W4P_CARD_VERIFY_ENABLED: 'true' };
+const VERIFY_CHARGE = 100;
 
 /** A worker pass with the `payment_method_change` handler too, wired as worker-boot does
  * (the shared harness registers only the handlers its scenarios enqueue). */
@@ -141,26 +141,26 @@ const cryptoPick: Scenario = {
     const http = await httpContext(baseUrl, query, 'mc-crypto');
     const contact = 'sp:mc-crypto';
     await seedSubs([{ externalUserId: contact, end: END }]);
-    await withCardCheckApp(
-      http,
-      async (on) => {
-        const link = await methodChange(on, contact);
-        assert.equal(link['kind'], 'checkout', 'always a link');
-        const id = String(link['sessionId']);
-        const read = await publicRead(on, id);
-        assert.equal(read['method'], null, 'no method preselected');
-        assert.equal(read['amount'], 0, 'priced as the card verify');
-        assert.equal(read['kind'], CheckoutSessionKind.CardChange);
+    await withCardCheckApp(http, async (on) => {
+      const link = await methodChange(on, contact);
+      assert.equal(link['kind'], 'checkout', 'always a link');
+      const id = String(link['sessionId']);
+      const read = await publicRead(on, id);
+      assert.equal(read['method'], null, 'no method preselected');
+      assert.equal(
+        read['amount'],
+        VERIFY_CHARGE,
+        'priced as the verify charge',
+      );
+      assert.equal(read['kind'], CheckoutSessionKind.CardChange);
 
-        await assertDoubleClickFlipsOnce(on, contact, id);
-        assert.equal(
-          (await pay(on, id, PaymentMethod.Card)).status,
-          409,
-          'a used link cannot pay again',
-        );
-      },
-      VERIFY_ON,
-    );
+      await assertDoubleClickFlipsOnce(on, contact, id);
+      assert.equal(
+        (await pay(on, id, PaymentMethod.Card)).status,
+        409,
+        'a used link cannot pay again',
+      );
+    });
   },
 };
 
@@ -239,34 +239,30 @@ const switchAfterRemap: Scenario = {
 };
 
 const cardPick: Scenario = {
-  name: 'method change without a method: card picked on the page hands out the verify form and changes nothing yet',
+  name: 'method change without a method: card picked on the page hands out the refunded verify charge and changes nothing yet',
   run: async ({ baseUrl, query }) => {
     const http = await httpContext(baseUrl, query, 'mc-card');
     const contact = 'sp:mc-card';
     await seedSubs([{ externalUserId: contact, end: END }]);
-    await withCardCheckApp(
-      http,
-      async (on) => {
-        const id = String((await methodChange(on, contact))['sessionId']);
+    await withCardCheckApp(http, async (on) => {
+      const id = String((await methodChange(on, contact))['sessionId']);
 
-        const paid = await pay(on, id, PaymentMethod.Card);
+      const paid = await pay(on, id, PaymentMethod.Card);
 
-        assert.equal(paid.status, 200, 'card pick → 200');
-        assert.equal(paid.body['kind'], 'form');
-        assert.equal(
-          (paid.body['fields'] as Json)['paymentSystem'],
-          'lookupCard',
-          'the verify form',
-        );
-        assert.equal(
-          await paymentOf(on, contact),
-          `${String(PaymentMethod.Card)}|tok_old`,
-          'the sub is untouched until the verify lands',
-        );
-        assert.equal(await methodChangeMessages(on, contact), '0');
-      },
-      VERIFY_ON,
-    );
+      assert.equal(paid.status, 200, 'card pick → 200');
+      assert.equal(paid.body['kind'], 'form');
+      assert.equal(
+        (paid.body['fields'] as Json)['amount'],
+        1,
+        'the 1 USD verify charge',
+      );
+      assert.equal(
+        await paymentOf(on, contact),
+        `${String(PaymentMethod.Card)}|tok_old`,
+        'the sub is untouched until the verify lands',
+      );
+      assert.equal(await methodChangeMessages(on, contact), '0');
+    });
   },
 };
 

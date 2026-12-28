@@ -392,10 +392,16 @@ export const boundPaymentSucceeded = (
   },
 });
 
+/** The payment a card change acts on, as its events name it. */
+type ChangedPayment = Pick<
+  Match,
+  'externalUserId' | 'subscriptionId' | 'method'
+>;
+
 /** card_change_succeeded — a card change tokenized/collected the new card (docs/23). */
 export const cardChangeSucceeded = (
   event: Charge,
-  match: Match,
+  match: ChangedPayment,
 ): CardChangeSucceededEvent => ({
   id: eventId(event.idemKey, 'card_change'),
   name: 'card_change_succeeded',
@@ -409,7 +415,8 @@ export const cardChangeSucceeded = (
 /** card_change_failed — the provider declined/errored a card change (docs/23). */
 export const cardChangeFailed = (
   event: Charge,
-  match: Match,
+  match: ChangedPayment,
+  reason: string = declineReason(event.payload),
 ): CardChangeFailedEvent => ({
   id: eventId(event.idemKey, 'card_change_failed'),
   name: 'card_change_failed',
@@ -417,7 +424,7 @@ export const cardChangeFailed = (
   correlationId: event.idemKey,
   externalUserId: match.externalUserId,
   aggregateId: match.subscriptionId ?? event.externalRef,
-  payload: { reason: declineReason(event.payload) },
+  payload: { reason },
 });
 
 /** The provider's refund reason (raw payload; string or code), when it gave one. */

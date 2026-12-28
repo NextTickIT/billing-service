@@ -91,7 +91,8 @@ export default {
       'Card verification only, nothing is charged now. First charge {amount} on {date}',
     cardCheckCharge:
       'We charge {verify} to verify your card and refund it right away. First charge {amount} on {date}',
-    redirecting: 'Redirecting to card verification…',
+    cardChangeCharge:
+      'We charge {verify} to verify the new card and refund it right away. Your next payment date stays the same',
     legalNote: 'By paying, you accept:',
     legalOffer: 'Offer',
     legalPrivacy: 'Privacy Policy',

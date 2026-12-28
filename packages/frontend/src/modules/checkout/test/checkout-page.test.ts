@@ -553,15 +553,23 @@ describe('a caller-locked method', () => {
 // The "Amount" row's label, in any of the three languages.
 const AMOUNT_LABEL = />(Amount|Сума|Сумма)</;
 
-// Up to date, card verify on: the change link charges nothing.
+// Up to date: the change link charges a dollar to prove the new card, and refunds it.
 const verifyChange: CheckoutSessionPublic = {
   ...single,
-  amount: 0,
+  amount: 100,
+  cardCheckChargeAmount: 100,
   kind: CheckoutSessionKind.CardChange,
   method: null,
   options: [
-    { amount: 0, period: 'P4W', promo: null, renewal: null, cycles: null },
+    { amount: 100, period: 'P4W', promo: null, renewal: null, cycles: null },
   ],
+};
+
+const owedChange: CheckoutSessionPublic = {
+  ...single,
+  amount: 30000,
+  kind: CheckoutSessionKind.CardChange,
+  method: null,
 };
 
 describe('a payment-method change link', () => {
@@ -569,26 +577,64 @@ describe('a payment-method change link', () => {
     vi.unstubAllEnvs();
   });
 
-  it('minted without a method offers card and crypto instead of starting the verify', async () => {
+  it('minted without a method offers card and crypto', async () => {
     vi.stubEnv('VITE_WHITEPAY_ENABLED', 'true');
 
     const html = await render(verifyChange, 'en');
 
     expect(html).toContain('checkout__methods');
     expect(html).toContain('Crypto');
-    expect(html).not.toContain('Redirecting to card verification');
   });
 
-  it('minted for card still goes straight to the card verify', async () => {
+  it('minted for card offers only card', async () => {
     vi.stubEnv('VITE_WHITEPAY_ENABLED', 'true');
 
     const html = await render(
-      { ...verifyChange, method: PaymentMethod.Card },
+      { ...verifyChange, method: PaymentMethod.Card, methodLocked: true },
       'en',
     );
 
-    expect(html).toContain('Redirecting to card verification');
+    expect(html).toContain('>Pay<');
     expect(html).not.toContain('checkout__methods');
+  });
+});
+
+describe('the charge that proves a new card', () => {
+  it.each([
+    [
+      'en',
+      'We charge $1 to verify the new card and refund it right away. Your next payment date stays the same',
+    ],
+    [
+      'uk',
+      'Спишемо $1 для перевірки нової картки й одразу повернемо. Дата наступного списання не зміниться',
+    ],
+    [
+      'ru',
+      'Спишем $1 для проверки новой карты и сразу вернём. Дата следующего списания не изменится',
+    ],
+  ])(
+    'says the charge that proves the new card comes back (%s)',
+    async (locale, expected) => {
+      const html = await render(verifyChange, locale);
+
+      expect(html).toContain(expected);
+    },
+  );
+
+  it('an owed link promises no refund', async () => {
+    const html = await render(owedChange, 'en');
+
+    expect(html).not.toContain('refund');
+  });
+
+  it('a link already sent to the provider still offers Pay, so another card can be tried', async () => {
+    const html = await render(
+      { ...verifyChange, status: CheckoutSessionStatus.Pending },
+      'en',
+    );
+
+    expect(html).toContain('>Pay<');
   });
 
   it.each([
@@ -693,6 +739,7 @@ describe('a crypto switch on a change link', () => {
 
       expect(html).toContain(expected);
       expect(html).not.toMatch(AMOUNT_LABEL);
+      expect(html).not.toContain('$1');
     },
   );
 
